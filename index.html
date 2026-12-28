@@ -89,16 +89,17 @@
       );
     }
 
-    // netkeiba等の出馬表コピペテキストをこのアプリの Race 形式に変換
+    // 「馬名 / 性齢 / ○○のデータベース / 騎手 斤量\tオッズ / N人気」形式と
+    // 従来の1行タブ区切り形式の両方に対応したパーサー
     function parseShutubaText(rawText, meta) {
       const normalized = toHalfWidth(String(rawText || "").replace(/\r\n?/g, "\n"));
-      const lines = normalized
+      const rawLines = normalized
         .split("\n")
-        .map(l => l.trim())
-        .filter(l => l.length > 0 && !/^(枠|馬番|印|馬名|性齢|斤量|騎手|厩舎|オッズ|人気)/.test(l));
+        .map(l => l.replace(/\u00a0/g, " ").trim())
+        .filter(l => l.length > 0);
 
       const detected = { ...meta };
-      const headerText = lines.slice(0, 5).join(" ");
+      const headerText = rawLines.slice(0, 5).join(" ");
 
       const raceNumMatch = headerText.match(/(\d{1,2}R)/);
       if (raceNumMatch) detected.raceNo = raceNumMatch[1];
@@ -113,57 +114,88 @@
       if (timeMatch) detected.postTime = timeMatch[1];
 
       const horses = [];
-      for (const line of lines) {
-        const cols = line.includes("\t")
-          ? line.split("\t").map(c => c.trim())
-          : line.split(/\s{2,}/).map(c => c.trim());
+      let pendingName = null;
+      let pendingJockey = "未定";
+      let pendingOdds = null;
 
-        const numIndex = cols.findIndex(c => /^(?:[1-9]|1[0-8])$/.test(c));
-        if (numIndex === -1) continue;
+      const isSexAgeLine = (line) => /^(?:牡|牝|セ|せん)\d{1,2}$/.test(line);
+      const isDatabaseLine = (line) => line.endsWith("のデータベース");
+      const isPopularityLine = (line) => /^\d+人気$/.test(line);
+      const isNoiseLine = (line) =>
+        line === "編集" ||
+        line === "--" ||
+        /^(枠|馬番|印|馬名|性齢|斤量|騎手|厩舎|オッズ|人気)/.test(line);
 
-        const num = Number(cols[numIndex]);
-        const rest = cols.slice(numIndex + 1).join(" ");
-
-        const sexAgeMatch = rest.match(/([牡牝セせん]\d{1,2})/);
-
-        let name = "不明";
-        if (sexAgeMatch && sexAgeMatch.index !== undefined) {
-          const beforeSexAge = rest.slice(0, sexAgeMatch.index).trim();
-          const parts = beforeSexAge.split(/\s+/).filter(Boolean);
-          name = parts[parts.length - 1] || "不明";
-        } else if (cols[numIndex + 1]) {
-          name = cols[numIndex + 1];
-        }
-
-        const weightMatch = rest.match(/[☆△▲◇★]?\s*(\d{2}(?:\.\d)?)\s+(?:[^\d\s]|未定|取消|除外)/);
-        let jockey = "未定";
-        if (weightMatch && weightMatch.index !== undefined) {
-          const afterWeight = rest.slice(weightMatch.index + weightMatch[0].length).trim();
-          const jockeyMatch = afterWeight.match(/^([ぁ-んァ-ヶ一-龠々ー・\s]{2,12}?)(?:\s+(?:美浦|栗東|地方|海外|[ァ-ヶ一-龠]{2,6}\s*\d|\d+\.\d))/);
-          const rawJockey = (jockeyMatch ? jockeyMatch[1] : afterWeight.split(/\s+/)[0] || "").trim();
-          if (rawJockey && !/^(取消|除外|未定|-)$/.test(rawJockey)) {
-            jockey = rawJockey;
-          }
-        }
-
-        const nums = Array.from(rest.matchAll(/\b(\d+(?:\.\d+)?)\b/g)).map(m => Number(m[1]));
-        const odds = nums.length >= 2 ? Math.max(1.0, nums[nums.length - 2]) : 10.0;
-
+      const flushPending = () => {
+        if (!pendingName) return;
         horses.push({
-          id: "h_" + Date.now() + "_" + num,
-          num,
-          name,
-          jockey,
-          odds,
+          id: "h_" + Date.now() + "_" + (horses.length + 1),
+          num: horses.length + 1,
+          name: pendingName,
+          jockey: pendingJockey || "未定",
+          odds: pendingOdds !== null ? Math.max(1.0, pendingOdds) : 10.0,
           recentForm: 80,
           distanceFit: 80,
           jockeyScore: 80
         });
+        pendingName = null;
+        pendingJockey = "未定";
+        pendingOdds = null;
+      };
+
+      for (const line of rawLines) {
+        if (isNoiseLine(line) || isSexAgeLine(line) || isDatabaseLine(line)) continue;
+
+        if (isPopularityLine(line)) {
+          flushPending();
+          continue;
+        }
+
+        // 「騎手 斤量\tオッズ」または「騎手 斤量 オッズ」行
+        const jockeyOddsMatch = line.match(
+          /^(.+?)\s+(\d{2}(?:\.\d)?)(?:\t+|\s{2,}|\s+)(\d+(?:\.\d+)?)$/
+        );
+        if (pendingName && jockeyOddsMatch) {
+          pendingJockey = jockeyOddsMatch[1].trim() || "未定";
+          pendingOdds = Number(jockeyOddsMatch[3]);
+          continue;
+        }
+
+        // タブ区切りの旧形式（馬名\t性齢 斤量 騎手 ... オッズ 人気）
+        const legacyCols = line.includes("\t")
+          ? line.split("\t").map(c => c.trim()).filter(Boolean)
+          : [];
+        if (legacyCols.length >= 3 && !pendingName) {
+          const numIndex = legacyCols.findIndex(c => /^(?:[1-9]|1[0-8])$/.test(c));
+          if (numIndex !== -1) {
+            const num = Number(legacyCols[numIndex]);
+            const rest = legacyCols.slice(numIndex + 1).join(" ");
+            const sexAgeMatch = rest.match(/([牡牝セせん]\d{1,2})/);
+            const name = sexAgeMatch && sexAgeMatch.index !== undefined
+              ? rest.slice(0, sexAgeMatch.index).trim().split(/\s+/).pop() || "不明"
+              : legacyCols[numIndex + 1] || "不明";
+            const nums = Array.from(rest.matchAll(/\b(\d+(?:\.\d+)?)\b/g)).map(m => Number(m[1]));
+            const odds = nums.length >= 2 ? Math.max(1.0, nums[nums.length - 2]) : 10.0;
+            horses.push({
+              id: "h_" + Date.now() + "_" + num,
+              num,
+              name,
+              jockey: "未定",
+              odds,
+              recentForm: 80,
+              distanceFit: 80,
+              jockeyScore: 80
+            });
+            continue;
+          }
+        }
+
+        // ここまで来たら新しい馬名の行とみなす
+        flushPending();
+        pendingName = line;
       }
 
-      const uniqueMap = new Map();
-      for (const h of horses) uniqueMap.set(h.num, h);
-      const sortedHorses = Array.from(uniqueMap.values()).sort((a, b) => a.num - b.num);
+      flushPending();
 
       return {
         id: "r_" + Date.now(),
@@ -171,10 +203,10 @@
         postTime: detected.postTime || "15:45",
         course: detected.course || "中山",
         raceNo: detected.raceNo || "11R",
-        name: detected.name || "新規レース",
+        name: detected.name || "貼り付けレース",
         distance: Number(detected.distance) || 2000,
         surface: detected.surface || "芝",
-        horses: sortedHorses
+        horses
       };
     }
 
@@ -302,7 +334,7 @@
         setPasteError("");
         const parsed = parseShutubaText(pasteText, pasteMeta);
         if (parsed.horses.length === 0) {
-          setPasteError("馬データを抽出できませんでした。出馬表の行（馬番・馬名・性齢など）が含まれているか確認してください。");
+          setPasteError("馬データを抽出できませんでした。出馬表の行が含まれているか確認してください。");
           setPreviewRace(null);
           return;
         }
@@ -633,7 +665,7 @@
                   <div>
                     <h2 className="text-lg font-bold text-slate-800">出馬表コピペ → レース追加</h2>
                     <p className="text-xs text-slate-500 mt-1">
-                      netkeibaなどの出馬表をコピーして貼り付けると、レース一覧に追加できます（近走・距離適性・騎手評価の初期値は80）。
+                      netkeibaの「馬名 / 性齢 / ○○のデータベース / 騎手 斤量 オッズ / N人気」形式のコピペに対応しています。
                     </p>
                   </div>
 
