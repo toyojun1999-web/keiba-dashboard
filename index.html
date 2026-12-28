@@ -387,9 +387,15 @@
           try {
             const parsed = JSON.parse(String(reader.result));
             if (Array.isArray(parsed) && parsed.length > 0 && parsed[0].horses) {
-              setRaces(parsed);
+              setRaces(prev => {
+                const importedMap = new Map(parsed.map(r => [r.id, r]));
+                const existingIds = new Set(prev.map(r => r.id));
+                const newOnes = parsed.filter(r => !existingIds.has(r.id));
+                const updatedPrev = prev.map(r => importedMap.get(r.id) || r);
+                return [...newOnes, ...updatedPrev];
+              });
               setSelectedRaceId(parsed[0].id);
-              alert("レースデータを読み込みました。");
+              alert(`${parsed.length}件のレースデータを追加（同一IDは更新）しました。`);
             } else {
               alert("JSONの形式が想定と異なります。");
             }
@@ -902,7 +908,7 @@
                 <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-3">
                   <h2 className="text-lg font-bold text-slate-800">データ管理（JSONインポート / エクスポート / 初期化）</h2>
                   <p className="text-xs text-slate-500">
-                    ※手動で作成したレースJSONファイルを読み込んで置き換えたり、現在の全レースをJSONとして保存したりできます。
+                    ※レースJSONファイルを読み込むと既存のレースを残したまま追加（同一IDは更新）されます。現在の全レースをJSONとして保存することもできます。
                   </p>
                   <div className="flex flex-wrap gap-3 pt-1">
                     <label className="bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium px-4 py-2 rounded-lg cursor-pointer transition">
