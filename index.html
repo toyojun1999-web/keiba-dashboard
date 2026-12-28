@@ -83,6 +83,101 @@
       weights: "keiba_dashboard_weights_v1"
     };
 
+    function toHalfWidth(str) {
+      return str.replace(/[Ａ-Ｚａ-ｚ０-９．]/g, ch =>
+        String.fromCharCode(ch.charCodeAt(0) - 0xfee0)
+      );
+    }
+
+    // netkeiba等の出馬表コピペテキストをこのアプリの Race 形式に変換
+    function parseShutubaText(rawText, meta) {
+      const normalized = toHalfWidth(String(rawText || "").replace(/\r\n?/g, "\n"));
+      const lines = normalized
+        .split("\n")
+        .map(l => l.trim())
+        .filter(l => l.length > 0 && !/^(枠|馬番|印|馬名|性齢|斤量|騎手|厩舎|オッズ|人気)/.test(l));
+
+      const detected = { ...meta };
+      const headerText = lines.slice(0, 5).join(" ");
+
+      const raceNumMatch = headerText.match(/(\d{1,2}R)/);
+      if (raceNumMatch) detected.raceNo = raceNumMatch[1];
+
+      const courseDistMatch = headerText.match(/(芝|ダート|ダ)\s*(\d{3,4})m/);
+      if (courseDistMatch) {
+        detected.surface = courseDistMatch[1] === "芝" ? "芝" : "ダ";
+        detected.distance = Number(courseDistMatch[2]);
+      }
+
+      const timeMatch = headerText.match(/(\d{1,2}:\d{2})発走/);
+      if (timeMatch) detected.postTime = timeMatch[1];
+
+      const horses = [];
+      for (const line of lines) {
+        const cols = line.includes("\t")
+          ? line.split("\t").map(c => c.trim())
+          : line.split(/\s{2,}/).map(c => c.trim());
+
+        const numIndex = cols.findIndex(c => /^(?:[1-9]|1[0-8])$/.test(c));
+        if (numIndex === -1) continue;
+
+        const num = Number(cols[numIndex]);
+        const rest = cols.slice(numIndex + 1).join(" ");
+
+        const sexAgeMatch = rest.match(/([牡牝セせん]\d{1,2})/);
+
+        let name = "不明";
+        if (sexAgeMatch && sexAgeMatch.index !== undefined) {
+          const beforeSexAge = rest.slice(0, sexAgeMatch.index).trim();
+          const parts = beforeSexAge.split(/\s+/).filter(Boolean);
+          name = parts[parts.length - 1] || "不明";
+        } else if (cols[numIndex + 1]) {
+          name = cols[numIndex + 1];
+        }
+
+        const weightMatch = rest.match(/[☆△▲◇★]?\s*(\d{2}(?:\.\d)?)\s+(?:[^\d\s]|未定|取消|除外)/);
+        let jockey = "未定";
+        if (weightMatch && weightMatch.index !== undefined) {
+          const afterWeight = rest.slice(weightMatch.index + weightMatch[0].length).trim();
+          const jockeyMatch = afterWeight.match(/^([ぁ-んァ-ヶ一-龠々ー・\s]{2,12}?)(?:\s+(?:美浦|栗東|地方|海外|[ァ-ヶ一-龠]{2,6}\s*\d|\d+\.\d))/);
+          const rawJockey = (jockeyMatch ? jockeyMatch[1] : afterWeight.split(/\s+/)[0] || "").trim();
+          if (rawJockey && !/^(取消|除外|未定|-)$/.test(rawJockey)) {
+            jockey = rawJockey;
+          }
+        }
+
+        const nums = Array.from(rest.matchAll(/\b(\d+(?:\.\d+)?)\b/g)).map(m => Number(m[1]));
+        const odds = nums.length >= 2 ? Math.max(1.0, nums[nums.length - 2]) : 10.0;
+
+        horses.push({
+          id: "h_" + Date.now() + "_" + num,
+          num,
+          name,
+          jockey,
+          odds,
+          recentForm: 80,
+          distanceFit: 80,
+          jockeyScore: 80
+        });
+      }
+
+      const uniqueMap = new Map();
+      for (const h of horses) uniqueMap.set(h.num, h);
+      const sortedHorses = Array.from(uniqueMap.values()).sort((a, b) => a.num - b.num);
+
+      return {
+        id: "r_" + Date.now(),
+        date: detected.date,
+        postTime: detected.postTime || "15:45",
+        course: detected.course || "中山",
+        raceNo: detected.raceNo || "11R",
+        name: detected.name || "新規レース",
+        distance: Number(detected.distance) || 2000,
+        surface: detected.surface || "芝",
+        horses: sortedHorses
+      };
+    }
+
     function calcHorseScore(horse, weights) {
       const totalWeight = weights.odds + weights.recentForm + weights.distanceFit + weights.jockeyScore || 1;
       const oddsVal = Math.max(1.0, Number(horse.odds) || 10);
@@ -106,7 +201,7 @@
     }
 
     function App() {
-      const [page, setPage] = useState("dashboard"); // dashboard | detail | settings
+      const [page, setPage] = useState("dashboard"); // dashboard | detail | import | settings
       const [races, setRaces] = useState(() => {
         try {
           const saved = localStorage.getItem(STORAGE_KEYS.races);
@@ -130,6 +225,20 @@
       const [newHorse, setNewHorse] = useState({
         name: "", jockey: "", odds: "5.0", recentForm: "80", distanceFit: "80", jockeyScore: "80"
       });
+
+      // 出馬表コピペ変換用ステート
+      const [pasteText, setPasteText] = useState("");
+      const [pasteMeta, setPasteMeta] = useState({
+        date: new Date().toISOString().slice(0, 10),
+        postTime: "15:45",
+        course: "中山",
+        raceNo: "11R",
+        name: "貼り付けレース",
+        distance: 2000,
+        surface: "芝"
+      });
+      const [previewRace, setPreviewRace] = useState(null);
+      const [pasteError, setPasteError] = useState("");
 
       useEffect(() => {
         localStorage.setItem(STORAGE_KEYS.races, JSON.stringify(races));
@@ -189,6 +298,34 @@
         setNewHorse({ name: "", jockey: "", odds: "5.0", recentForm: "80", distanceFit: "80", jockeyScore: "80" });
       };
 
+      const handleConvertPaste = () => {
+        setPasteError("");
+        const parsed = parseShutubaText(pasteText, pasteMeta);
+        if (parsed.horses.length === 0) {
+          setPasteError("馬データを抽出できませんでした。出馬表の行（馬番・馬名・性齢など）が含まれているか確認してください。");
+          setPreviewRace(null);
+          return;
+        }
+        setPreviewRace(parsed);
+      };
+
+      const handleAddPreviewRace = () => {
+        if (!previewRace) return;
+        setRaces(prev => [previewRace, ...prev]);
+        setSelectedRaceId(previewRace.id);
+        setPage("detail");
+      };
+
+      const handleDownloadRacesJSON = () => {
+        const blob = new Blob([JSON.stringify(races, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "keiba_races.json";
+        a.click();
+        URL.revokeObjectURL(url);
+      };
+
       const handleImportJSON = (e) => {
         const file = e.target.files?.[0];
         if (!file) return;
@@ -240,6 +377,12 @@
                   className={`px-3 py-1.5 rounded-lg text-sm font-medium transition ${page === "detail" ? "bg-white text-emerald-800" : "bg-emerald-600 hover:bg-emerald-500"}`}
                 >
                   詳細・予想
+                </button>
+                <button
+                  onClick={() => setPage("import")}
+                  className={`px-3 py-1.5 rounded-lg text-sm font-medium transition ${page === "import" ? "bg-white text-emerald-800" : "bg-emerald-600 hover:bg-emerald-500"}`}
+                >
+                  出馬表コピペ
                 </button>
                 <button
                   onClick={() => setPage("settings")}
@@ -317,7 +460,7 @@
                               <span className="w-6 h-6 rounded-full bg-rose-100 text-rose-700 border border-rose-300 text-xs font-bold flex items-center justify-center">◎</span>
                               <div>
                                 <div className="text-sm font-semibold">{topHorse.name}</div>
-                                <div className="text-[11px] text-slate-500">単勝 {topHorse.odds.toFixed(1)}倍 / {topHorse.jockey}</div>
+                                <div className="text-[11px] text-slate-500">単勝 {Number(topHorse.odds).toFixed(1)}倍 / {topHorse.jockey}</div>
                               </div>
                             </div>
                             <div className="text-right">
@@ -484,6 +627,144 @@
               </div>
             )}
 
+            {page === "import" && (
+              <div className="space-y-4">
+                <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-4">
+                  <div>
+                    <h2 className="text-lg font-bold text-slate-800">出馬表コピペ → レース追加</h2>
+                    <p className="text-xs text-slate-500 mt-1">
+                      netkeibaなどの出馬表をコピーして貼り付けると、レース一覧に追加できます（近走・距離適性・騎手評価の初期値は80）。
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                    <label className="text-xs font-medium text-slate-600">
+                      日付
+                      <input
+                        type="date"
+                        value={pasteMeta.date}
+                        onChange={e => setPasteMeta({ ...pasteMeta, date: e.target.value })}
+                        className="mt-1 w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm"
+                      />
+                    </label>
+                    <label className="text-xs font-medium text-slate-600">
+                      発走時刻
+                      <input
+                        type="text"
+                        value={pasteMeta.postTime}
+                        onChange={e => setPasteMeta({ ...pasteMeta, postTime: e.target.value })}
+                        className="mt-1 w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm"
+                      />
+                    </label>
+                    <label className="text-xs font-medium text-slate-600">
+                      競馬場
+                      <input
+                        type="text"
+                        value={pasteMeta.course}
+                        onChange={e => setPasteMeta({ ...pasteMeta, course: e.target.value })}
+                        className="mt-1 w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm"
+                      />
+                    </label>
+                    <label className="text-xs font-medium text-slate-600">
+                      R数
+                      <input
+                        type="text"
+                        value={pasteMeta.raceNo}
+                        onChange={e => setPasteMeta({ ...pasteMeta, raceNo: e.target.value })}
+                        className="mt-1 w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm"
+                      />
+                    </label>
+                    <label className="text-xs font-medium text-slate-600 col-span-2">
+                      レース名
+                      <input
+                        type="text"
+                        value={pasteMeta.name}
+                        onChange={e => setPasteMeta({ ...pasteMeta, name: e.target.value })}
+                        className="mt-1 w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm"
+                      />
+                    </label>
+                    <label className="text-xs font-medium text-slate-600">
+                      コース
+                      <select
+                        value={pasteMeta.surface}
+                        onChange={e => setPasteMeta({ ...pasteMeta, surface: e.target.value })}
+                        className="mt-1 w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm bg-white"
+                      >
+                        <option value="芝">芝</option>
+                        <option value="ダ">ダ</option>
+                      </select>
+                    </label>
+                    <label className="text-xs font-medium text-slate-600">
+                      距離(m)
+                      <input
+                        type="number"
+                        value={pasteMeta.distance}
+                        onChange={e => setPasteMeta({ ...pasteMeta, distance: Number(e.target.value) })}
+                        className="mt-1 w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm"
+                      />
+                    </label>
+                  </div>
+
+                  <textarea
+                    rows="8"
+                    value={pasteText}
+                    onChange={e => setPasteText(e.target.value)}
+                    placeholder="ここに出馬表のテキストを貼り付けてください..."
+                    className="w-full border border-slate-300 rounded-lg p-3 text-sm font-mono"
+                  />
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={handleConvertPaste}
+                      className="bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+                    >
+                      変換してプレビュー
+                    </button>
+                    {previewRace && (
+                      <button
+                        type="button"
+                        onClick={handleAddPreviewRace}
+                        className="bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+                      >
+                        ＋ このレースをダッシュボードに追加
+                      </button>
+                    )}
+                  </div>
+
+                  {pasteError && <p className="text-sm text-rose-600">{pasteError}</p>}
+
+                  {previewRace && (
+                    <div className="border border-slate-200 rounded-lg overflow-x-auto">
+                      <div className="bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 border-b border-slate-200">
+                        プレビュー: {previewRace.course} {previewRace.raceNo} {previewRace.name}（{previewRace.horses.length}頭）
+                      </div>
+                      <table className="w-full text-sm text-left">
+                        <thead className="bg-slate-100 text-xs text-slate-600">
+                          <tr>
+                            <th className="px-3 py-2">馬番</th>
+                            <th className="px-3 py-2">馬名</th>
+                            <th className="px-3 py-2">騎手</th>
+                            <th className="px-3 py-2 text-right">単勝オッズ</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {previewRace.horses.map(h => (
+                            <tr key={h.id}>
+                              <td className="px-3 py-2">{h.num}</td>
+                              <td className="px-3 py-2 font-semibold">{h.name}</td>
+                              <td className="px-3 py-2">{h.jockey}</td>
+                              <td className="px-3 py-2 text-right">{Number(h.odds).toFixed(1)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             {page === "settings" && (
               <div className="space-y-4">
                 <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-4">
@@ -515,15 +796,21 @@
                 </div>
 
                 <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-3">
-                  <h2 className="text-lg font-bold text-slate-800">データ管理（JSONインポート / 初期化）</h2>
+                  <h2 className="text-lg font-bold text-slate-800">データ管理（JSONインポート / エクスポート / 初期化）</h2>
                   <p className="text-xs text-slate-500">
-                    ※手動で作成したレースJSONファイルを読み込んで置き換えできます。
+                    ※手動で作成したレースJSONファイルを読み込んで置き換えたり、現在の全レースをJSONとして保存したりできます。
                   </p>
                   <div className="flex flex-wrap gap-3 pt-1">
                     <label className="bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium px-4 py-2 rounded-lg cursor-pointer transition">
                       JSONファイルを読み込む
                       <input type="file" accept=".json" onChange={handleImportJSON} className="hidden" />
                     </label>
+                    <button
+                      onClick={handleDownloadRacesJSON}
+                      className="bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+                    >
+                      現在の全レースをJSON保存
+                    </button>
                     <button
                       onClick={handleResetData}
                       className="bg-slate-200 hover:bg-slate-300 text-slate-700 text-sm font-medium px-4 py-2 rounded-lg transition"
@@ -539,19 +826,25 @@
           <nav className="md:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 flex justify-around py-2 z-20">
             <button
               onClick={() => setPage("dashboard")}
-              className={`text-xs font-semibold px-3 py-1.5 rounded-lg ${page === "dashboard" ? "bg-emerald-50 text-emerald-700" : "text-slate-500"}`}
+              className={`text-xs font-semibold px-2.5 py-1.5 rounded-lg ${page === "dashboard" ? "bg-emerald-50 text-emerald-700" : "text-slate-500"}`}
             >
               レース一覧
             </button>
             <button
               onClick={() => setPage("detail")}
-              className={`text-xs font-semibold px-3 py-1.5 rounded-lg ${page === "detail" ? "bg-emerald-50 text-emerald-700" : "text-slate-500"}`}
+              className={`text-xs font-semibold px-2.5 py-1.5 rounded-lg ${page === "detail" ? "bg-emerald-50 text-emerald-700" : "text-slate-500"}`}
             >
               詳細・予想
             </button>
             <button
+              onClick={() => setPage("import")}
+              className={`text-xs font-semibold px-2.5 py-1.5 rounded-lg ${page === "import" ? "bg-emerald-50 text-emerald-700" : "text-slate-500"}`}
+            >
+              コピペ
+            </button>
+            <button
               onClick={() => setPage("settings")}
-              className={`text-xs font-semibold px-3 py-1.5 rounded-lg ${page === "settings" ? "bg-emerald-50 text-emerald-700" : "text-slate-500"}`}
+              className={`text-xs font-semibold px-2.5 py-1.5 rounded-lg ${page === "settings" ? "bg-emerald-50 text-emerald-700" : "text-slate-500"}`}
             >
               重み設定
             </button>
