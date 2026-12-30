@@ -9,9 +9,13 @@ import {
 } from "./data/defaultRaces";
 import {
   PAST_CSV_TEMPLATE,
+  RACE_CSV_TEMPLATE,
+  detectCsvKind,
   mergePastPerformances,
   parsePastPerformanceCsv,
+  parseRaceEntryCsv,
   type CsvImportResult,
+  type RaceCsvImportResult,
 } from "./lib/csv";
 import { createId, parseShutubaText } from "./lib/parser";
 import { buildPredictions, type HorsePrediction } from "./lib/prediction";
@@ -114,6 +118,7 @@ export default function App() {
   const [pasteError, setPasteError] = useState("");
   const [csvText, setCsvText] = useState("");
   const [csvPreview, setCsvPreview] = useState<CsvImportResult | null>(null);
+  const [raceCsvPreview, setRaceCsvPreview] = useState<RaceCsvImportResult | null>(null);
   const [resultForm, setResultForm] = useState<{
     finish: string[];
     winPayout: string;
@@ -455,8 +460,29 @@ export default function App() {
     setResultForm({ finish: ["", "", "", "", ""], winPayout: "", placePayouts: ["", "", ""] });
   };
 
-  const handleParseCsv = () => {
-    setCsvPreview(parsePastPerformanceCsv(csvText));
+  const handleParseCsv = (text: string = csvText) => {
+    // 出馬表CSV（race_id形式）と過去走CSVを自動判別する
+    if (detectCsvKind(text) === "race") {
+      setRaceCsvPreview(parseRaceEntryCsv(text));
+      setCsvPreview(null);
+    } else {
+      setCsvPreview(parsePastPerformanceCsv(text));
+      setRaceCsvPreview(null);
+    }
+  };
+
+  const handleImportRaceCsv = () => {
+    if (!raceCsvPreview || raceCsvPreview.races.length === 0) return;
+    const imported = raceCsvPreview.races;
+    setRaces((prev) => mergeRaces(prev, imported));
+    setSelectedRaceId(imported[0].id);
+    setRaceCsvPreview(null);
+    setCsvText("");
+    const horseCount = imported.reduce((sum, r) => sum + r.horses.length, 0);
+    setNotice(
+      `出馬表CSVから${imported.length}レース・${horseCount}頭を取り込みました（同一IDは更新）。詳細画面で推定勝率・期待値を確認できます。`,
+    );
+    setPage("detail");
   };
 
   const handleImportCsv = () => {
@@ -464,6 +490,7 @@ export default function App() {
     const { merged, added } = mergePastPerformances(pastPerformances, csvPreview.records);
     setPastPerformances(merged);
     setCsvPreview(null);
+    setRaceCsvPreview(null);
     setCsvText("");
     setNotice(
       `過去走を${added}件取り込みました（重複${csvPreview.records.length - added}件は除外、合計${merged.length}件）。`,
@@ -1295,9 +1322,9 @@ export default function App() {
 
             <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-4">
               <div>
-                <h2 className="text-lg font-bold text-slate-800">過去走CSV取り込み</h2>
+                <h2 className="text-lg font-bold text-slate-800">CSV取り込み（出馬表／過去走）</h2>
                 <p className="text-xs text-slate-500 mt-1">
-                  馬名で出走馬と紐付け、近走・距離適性・コース適性・休養・騎手評価を実データから計算します。日本語・英語どちらのヘッダーでも取り込めます。現在 {pastPerformances.length}件保存中。
+                  出馬表CSV（race_id,date,course,raceNo,distance,surface,num,name,jockey,odds,recentForm,distanceFit,jockeyScore 形式）と過去走CSVの両方に対応し、自動判別します。出馬表CSVはレースとして取り込み、手入力スコア（recentForm等）も基礎スコア計算に使います。過去走CSVは馬名で紐付けます。現在、過去走 {pastPerformances.length}件保存中。
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -1308,7 +1335,16 @@ export default function App() {
                   }
                   className="bg-slate-200 hover:bg-slate-300 text-slate-700 text-sm font-medium px-4 py-2 rounded-lg transition"
                 >
-                  テンプレートCSVをダウンロード
+                  過去走テンプレート
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadText("race_entry_template.csv", RACE_CSV_TEMPLATE, "text/csv")
+                  }
+                  className="bg-slate-200 hover:bg-slate-300 text-slate-700 text-sm font-medium px-4 py-2 rounded-lg transition"
+                >
+                  出馬表テンプレート
                 </button>
                 <label className="bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium px-4 py-2 rounded-lg cursor-pointer transition">
                   CSVファイルを選ぶ
@@ -1320,7 +1356,7 @@ export default function App() {
                       if (file) {
                         void file.text().then((text) => {
                           setCsvText(text);
-                          setCsvPreview(parsePastPerformanceCsv(text));
+                          handleParseCsv(text);
                         });
                       }
                       e.target.value = "";
@@ -1346,13 +1382,13 @@ export default function App() {
                 rows={6}
                 value={csvText}
                 onChange={(e) => setCsvText(e.target.value)}
-                placeholder={PAST_CSV_TEMPLATE}
+                placeholder={RACE_CSV_TEMPLATE}
                 className="w-full border border-slate-300 rounded-lg p-3 text-sm font-mono"
               />
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={handleParseCsv}
+                  onClick={() => handleParseCsv()}
                   className="bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
                 >
                   検証してプレビュー
@@ -1363,10 +1399,79 @@ export default function App() {
                     onClick={handleImportCsv}
                     className="bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
                   >
-                    ＋ {csvPreview.records.length}件を取り込む（重複は除外）
+                    ＋ 過去走{csvPreview.records.length}件を取り込む（重複は除外）
+                  </button>
+                )}
+                {raceCsvPreview && raceCsvPreview.races.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleImportRaceCsv}
+                    className="bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+                  >
+                    ＋ {raceCsvPreview.races.length}レース・
+                    {raceCsvPreview.races.reduce((sum, r) => sum + r.horses.length, 0)}
+                    頭を取り込んで計算する
                   </button>
                 )}
               </div>
+              {raceCsvPreview && (
+                <div className="space-y-2 text-sm">
+                  <p className="text-slate-700">
+                    出馬表CSVとして判別:{" "}
+                    <span className="font-bold">
+                      {raceCsvPreview.races.length}レース・
+                      {raceCsvPreview.races.reduce((sum, r) => sum + r.horses.length, 0)}頭
+                    </span>
+                    {raceCsvPreview.errors.length > 0 && (
+                      <span className="text-rose-600">
+                        {" "}
+                        / エラー {raceCsvPreview.errors.length}行
+                      </span>
+                    )}
+                  </p>
+                  {raceCsvPreview.errors.length > 0 && (
+                    <ul className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 space-y-1 max-h-40 overflow-y-auto">
+                      {raceCsvPreview.errors.slice(0, 50).map((err) => (
+                        <li key={err}>{err}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {raceCsvPreview.races.map((race) => (
+                    <div key={race.id} className="border border-slate-200 rounded-lg overflow-x-auto">
+                      <div className="bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 border-b border-slate-200">
+                        {race.date} {race.course} {race.raceNo} {race.name}（{race.surface}
+                        {race.distance}m・{race.horses.length}頭）
+                      </div>
+                      <table className="w-full min-w-[560px] text-sm text-left">
+                        <thead className="bg-slate-100 text-xs text-slate-600">
+                          <tr>
+                            <th className="px-3 py-2">馬番</th>
+                            <th className="px-3 py-2">馬名</th>
+                            <th className="px-3 py-2">騎手</th>
+                            <th className="px-3 py-2 text-right">オッズ</th>
+                            <th className="px-3 py-2 text-right">近走</th>
+                            <th className="px-3 py-2 text-right">距離適性</th>
+                            <th className="px-3 py-2 text-right">騎手評価</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {race.horses.map((h) => (
+                            <tr key={h.id}>
+                              <td className="px-3 py-2">{h.num}</td>
+                              <td className="px-3 py-2 font-semibold">{h.name}</td>
+                              <td className="px-3 py-2">{h.jockey}</td>
+                              <td className="px-3 py-2 text-right">{h.odds.toFixed(1)}</td>
+                              <td className="px-3 py-2 text-right">{h.recentForm}</td>
+                              <td className="px-3 py-2 text-right">{h.distanceFit}</td>
+                              <td className="px-3 py-2 text-right">{h.jockeyScore}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ))}
+                </div>
+              )}
               {csvPreview && (
                 <div className="space-y-2 text-sm">
                   <p className="text-slate-700">
