@@ -1,0 +1,381 @@
+import "fake-indexeddb/auto";
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_FEATURE_WEIGHTS,
+  DEFAULT_RACES,
+  DEFAULT_WEIGHTS,
+} from "../src/data/defaultRaces";
+import { mergePastPerformances, parsePastPerformanceCsv } from "../src/lib/csv";
+import { calcFundamental } from "../src/lib/features";
+import { parseShutubaText } from "../src/lib/parser";
+import { buildPredictions } from "../src/lib/prediction";
+import {
+  expectedValue,
+  kellyAmount,
+  kellyFraction,
+  marketProbabilities,
+  modelProbabilities,
+  placeCountForField,
+  placeProbabilities,
+} from "../src/lib/probability";
+import { KeibaDatabase, addSnapshot, deleteSnapshot, loadState } from "../src/lib/storage";
+import { createBackup, parseImportData } from "../src/lib/validation";
+import {
+  calibrationBins,
+  collectVerifiedRaces,
+  estimateParams,
+  logLoss,
+  topPickStats,
+  walkForward,
+  type VerifiedRace,
+} from "../src/lib/verification";
+import type {
+  PastPerformance,
+  PredictionSnapshot,
+  Race,
+  RaceMeta,
+  RaceResult,
+} from "../src/types";
+
+const meta: RaceMeta = {
+  date: "2026-12-27",
+  postTime: "15:45",
+  course: "中山",
+  raceNo: "11R",
+  name: "テストレース",
+  distance: 2000,
+  surface: "芝",
+};
+
+describe("probability", () => {
+  it("market probabilities sum to 1 and remove overround", () => {
+    const probs = marketProbabilities([2.0, 4.0, 4.0]);
+    expect(probs.reduce((s, v) => s + v, 0)).toBeCloseTo(1, 10);
+    expect(probs[0]).toBeCloseTo(0.5, 10);
+  });
+
+  it("model probabilities sum to 1", () => {
+    const market = marketProbabilities([2.8, 3.2, 5.4, 12.5, 18.0]);
+    const model = modelProbabilities(market, [90, 85, 70, 60, 50], { a: 1.0, b: 0.3 });
+    expect(model.reduce((s, v) => s + v, 0)).toBeCloseTo(1, 10);
+  });
+
+  it("a=1,b=0 reproduces market probabilities exactly", () => {
+    const market = marketProbabilities([2.8, 3.2, 5.4, 12.5]);
+    const model = modelProbabilities(market, [90, 10, 50, 50], { a: 1, b: 0 });
+    model.forEach((p, i) => expect(p).toBeCloseTo(market[i], 12));
+  });
+
+  it("higher fundamental score raises model probability when b>0", () => {
+    const market = marketProbabilities([4.0, 4.0]);
+    const model = modelProbabilities(market, [90, 50], { a: 1, b: 0.3 });
+    expect(model[0]).toBeGreaterThan(model[1]);
+  });
+
+  it("place probabilities are monotonic in win probability and bounded", () => {
+    const win = [0.4, 0.3, 0.15, 0.1, 0.05];
+    const place = placeProbabilities(win, 3);
+    for (let i = 1; i < place.length; i++) {
+      expect(place[i - 1]).toBeGreaterThan(place[i]);
+    }
+    place.forEach((p) => {
+      expect(p).toBeGreaterThanOrEqual(0);
+      expect(p).toBeLessThanOrEqual(1);
+    });
+    // 3着以内に入る馬は3頭なので合計は3
+    expect(place.reduce((s, v) => s + v, 0)).toBeCloseTo(3, 6);
+  });
+
+  it("place count depends on field size", () => {
+    expect(placeCountForField(18)).toBe(3);
+    expect(placeCountForField(7)).toBe(2);
+    expect(placeCountForField(4)).toBe(1);
+  });
+
+  it("expected value and kelly are capped", () => {
+    expect(expectedValue(0.5, 3.0)).toBeCloseTo(0.5, 10);
+    expect(kellyFraction(0.5, 3.0)).toBe(0.02); // 上限2%
+    expect(kellyFraction(0.1, 3.0)).toBe(0);
+    expect(kellyAmount(0.5, 3.0, 10000)).toBe(200);
+    expect(kellyAmount(0.5, 3.0, 0)).toBe(0);
+  });
+});
+
+function past(partial: Partial<PastPerformance>): PastPerformance {
+  return {
+    id: `pp-${Math.random()}`,
+    horseName: "テスト馬",
+    date: "2026-11-01",
+    course: "東京",
+    surface: "芝",
+    distance: 2000,
+    finish: 1,
+    fieldSize: 16,
+    ...partial,
+  };
+}
+
+describe("features", () => {
+  const race: Race = {
+    id: "r",
+    date: "2026-12-27",
+    postTime: "15:45",
+    course: "中山",
+    raceNo: "11R",
+    name: "テスト",
+    distance: 2000,
+    surface: "芝",
+    horses: [
+      {
+        id: "h1",
+        num: 1,
+        name: "テスト馬",
+        jockey: "騎手A",
+        odds: 3.0,
+        recentForm: 80,
+        distanceFit: 80,
+        jockeyScore: 80,
+      },
+    ],
+  };
+
+  it("missing past data yields neutral scores and zero completeness", () => {
+    const result = calcFundamental(race, race.horses[0], [], DEFAULT_FEATURE_WEIGHTS);
+    expect(result.dataCompleteness).toBe(0);
+    const recent = result.elements.find((e) => e.key === "recentForm")!;
+    expect(recent.score).toBe(50);
+    expect(recent.hasData).toBe(false);
+  });
+
+  it("winning past performances raise the fundamental score", () => {
+    const records = [
+      past({ date: "2026-12-01", finish: 1 }),
+      past({ date: "2026-11-01", finish: 2 }),
+      past({ date: "2026-10-01", finish: 1 }),
+    ];
+    const result = calcFundamental(race, race.horses[0], records, DEFAULT_FEATURE_WEIGHTS);
+    expect(result.score).toBeGreaterThan(70);
+    expect(result.dataCompleteness).toBeGreaterThan(0.7);
+    expect(result.pastCount).toBe(3);
+  });
+
+  it("ignores performances on or after the race date (no leakage)", () => {
+    const records = [past({ date: "2026-12-27", finish: 1 }), past({ date: "2027-01-05" })];
+    const result = calcFundamental(race, race.horses[0], records, DEFAULT_FEATURE_WEIGHTS);
+    expect(result.pastCount).toBe(0);
+    expect(result.dataCompleteness).toBe(0);
+  });
+});
+
+describe("csv import", () => {
+  it("parses Japanese headers and reports bad rows", () => {
+    const text = [
+      "馬名,日付,競馬場,R,馬場,距離,着順,頭数,騎手",
+      "テスト馬,2026-11-29,東京,11R,芝,2400,2,16,騎手A",
+      "悪い馬,2026/13/40,東京,11R,芝,2400,2,16,騎手B",
+      "着順超過,2026-11-29,東京,11R,ダート,1600,20,16,騎手C",
+    ].join("\n");
+    const result = parsePastPerformanceCsv(text);
+    expect(result.records).toHaveLength(1);
+    expect(result.records[0]).toMatchObject({ horseName: "テスト馬", finish: 2, surface: "芝" });
+    expect(result.errors).toHaveLength(2);
+    expect(result.errors[0]).toContain("3行目");
+  });
+
+  it("parses English headers and quoted cells", () => {
+    const text = [
+      "horseName,date,course,surface,distance,finish,fieldSize",
+      '"テスト,馬",2026/11/29,Tokyo,turf,2400,1,16',
+    ].join("\n");
+    const result = parsePastPerformanceCsv(text);
+    expect(result.errors).toEqual([]);
+    expect(result.records[0].horseName).toBe("テスト,馬");
+    expect(result.records[0].date).toBe("2026-11-29");
+  });
+
+  it("rejects missing required columns", () => {
+    const result = parsePastPerformanceCsv("馬名,日付\nテスト馬,2026-11-29");
+    expect(result.records).toEqual([]);
+    expect(result.errors[0]).toContain("必須列");
+  });
+
+  it("merges without duplicates", () => {
+    const { records } = parsePastPerformanceCsv(
+      "馬名,日付,競馬場,馬場,距離,着順,頭数\nテスト馬,2026-11-29,東京,芝,2400,2,16",
+    );
+    const first = mergePastPerformances([], records);
+    const second = mergePastPerformances(first.merged, records);
+    expect(first.added).toBe(1);
+    expect(second.added).toBe(0);
+    expect(second.merged).toHaveLength(1);
+  });
+});
+
+describe("parser phase2 fields", () => {
+  it("captures sexAge and weightCarried", () => {
+    const race = parseShutubaText(
+      ["サンプルスター", "牡5", "サンプルスターのデータベース", "騎手A 57.0\t3.2", "2人気"].join("\n"),
+      meta,
+    );
+    expect(race.horses[0].sexAge).toBe("牡5");
+    expect(race.horses[0].weightCarried).toBe(57.0);
+  });
+});
+
+function makeSnapshot(
+  raceId: string,
+  winnerIdx: number,
+  createdAt = "2026-12-27T06:00:00.000Z",
+): { snapshot: PredictionSnapshot; result: RaceResult } {
+  const entries = [0.5, 0.3, 0.2].map((p, i) => ({
+    horseId: `${raceId}-h${i}`,
+    num: i + 1,
+    name: `馬${i}`,
+    odds: [2.0, 3.3, 5.0][i],
+    score: 80 - i * 5,
+    fundamentalScore: 90 - i * 20,
+    marketProb: p,
+    modelProb: p,
+    placeProb: Math.min(1, p * 2),
+    expectedValue: p * [2.0, 3.3, 5.0][i] - 1,
+    dataCompleteness: 0.8,
+  }));
+  return {
+    snapshot: {
+      id: `snap-${raceId}`,
+      raceId,
+      raceDate: "2026-12-27",
+      createdAt,
+      modelVersion: "phase2-v1",
+      params: { a: 1, b: 0.3 },
+      weights: { ...DEFAULT_WEIGHTS },
+      entries,
+    },
+    result: {
+      raceId,
+      finishOrder: [`${raceId}-h${winnerIdx}`],
+      payouts: { win: { [`${raceId}-h${winnerIdx}`]: [200, 330, 500][winnerIdx] } },
+      recordedAt: "2026-12-27T07:00:00.000Z",
+    },
+  };
+}
+
+describe("verification", () => {
+  it("collects only races with both snapshot and result, latest snapshot wins", () => {
+    const a = makeSnapshot("r1", 0);
+    const older = { ...a.snapshot, id: "snap-old", createdAt: "2026-12-27T05:00:00.000Z" };
+    const noResult = makeSnapshot("r2", 1);
+    const verified = collectVerifiedRaces(
+      [older, a.snapshot, noResult.snapshot],
+      [a.result],
+    );
+    expect(verified).toHaveLength(1);
+    expect(verified[0].snapshot.id).toBe("snap-r1");
+  });
+
+  it("computes log loss and top pick stats", () => {
+    const races: VerifiedRace[] = [0, 0, 1, 2].map((winner, i) => {
+      const { snapshot, result } = makeSnapshot(`r${i}`, winner);
+      return collectVerifiedRaces([snapshot], [result])[0];
+    });
+    const loss = logLoss(races, (e) => e.modelProb)!;
+    const expected =
+      (-Math.log(0.5) * 2 - Math.log(0.3) - Math.log(0.2)) / 4;
+    expect(loss).toBeCloseTo(expected, 10);
+    const top = topPickStats(races);
+    expect(top.bets).toBe(4);
+    expect(top.hits).toBe(2);
+    expect(top.roi).toBeCloseTo(1.0, 10); // 200円×2 / 400円
+  });
+
+  it("calibration bins count entries", () => {
+    const { snapshot, result } = makeSnapshot("r1", 0);
+    const verified = collectVerifiedRaces([snapshot], [result]);
+    const bins = calibrationBins(verified);
+    const total = bins.reduce((s, b) => s + b.count, 0);
+    expect(total).toBe(3);
+    const topBin = bins.find((b) => b.label === "50%以上")!;
+    expect(topBin.actualRate).toBe(1);
+  });
+
+  it("estimates params by grid search and walk-forward splits in time order", () => {
+    const races: VerifiedRace[] = Array.from({ length: 20 }, (_, i) => {
+      const { snapshot, result } = makeSnapshot(`r${i}`, i % 3 === 2 ? 1 : 0);
+      return collectVerifiedRaces([snapshot], [result])[0];
+    });
+    const estimate = estimateParams(races)!;
+    expect(estimate.sampleSize).toBe(20);
+    expect(estimate.params.a).toBeGreaterThanOrEqual(0.6);
+    expect(estimate.params.b).toBeGreaterThanOrEqual(0);
+    const wf = walkForward(races)!;
+    expect(wf.trainSize).toBe(10);
+    expect(wf.testSize).toBe(10);
+    expect(wf.testLogLossMarket).not.toBeNull();
+  });
+});
+
+describe("prediction integration", () => {
+  it("builds predictions sorted by model probability summing to 1", () => {
+    const race = structuredClone(DEFAULT_RACES[0]);
+    const predictions = buildPredictions(
+      race,
+      DEFAULT_WEIGHTS,
+      DEFAULT_FEATURE_WEIGHTS,
+      { a: 1, b: 0.3 },
+      [],
+    );
+    const total = predictions.reduce((s, p) => s + p.modelProb, 0);
+    expect(total).toBeCloseTo(1, 10);
+    for (let i = 1; i < predictions.length; i++) {
+      expect(predictions[i - 1].modelProb).toBeGreaterThanOrEqual(predictions[i].modelProb);
+    }
+  });
+});
+
+describe("storage and backup phase2", () => {
+  it("stores snapshots in Dexie v2 and deletes them", async () => {
+    const database = new KeibaDatabase(`keiba-phase2-${Date.now()}`);
+    try {
+      const { snapshot } = makeSnapshot("r1", 0);
+      await addSnapshot(snapshot, database);
+      const state = await loadState(database);
+      expect(state.snapshots).toHaveLength(1);
+      expect(state.snapshots[0].entries[0].odds).toBe(2.0);
+      await deleteSnapshot(snapshot.id, database);
+      const after = await loadState(database);
+      expect(after.snapshots).toHaveLength(0);
+    } finally {
+      database.close();
+      await database.delete();
+    }
+  });
+
+  it("backup v2 round-trips phase2 data and old backup still imports", () => {
+    const { snapshot, result } = makeSnapshot("r1", 0);
+    const backup = createBackup(structuredClone(DEFAULT_RACES), DEFAULT_WEIGHTS, {
+      pastPerformances: [past({})],
+      results: [result],
+      snapshots: [snapshot],
+      featureWeights: DEFAULT_FEATURE_WEIGHTS,
+      modelParams: { a: 1.1, b: 0.4 },
+      bankroll: 30000,
+    });
+    expect(backup.version).toBe(2);
+    const imported = parseImportData(backup)!;
+    expect(imported.snapshots).toHaveLength(1);
+    expect(imported.results).toHaveLength(1);
+    expect(imported.pastPerformances).toHaveLength(1);
+    expect(imported.modelParams).toEqual({ a: 1.1, b: 0.4 });
+    expect(imported.bankroll).toBe(30000);
+
+    const oldBackup = {
+      version: 1,
+      exportedAt: "2026-12-30T00:00:00.000Z",
+      races: structuredClone(DEFAULT_RACES),
+      weights: DEFAULT_WEIGHTS,
+    };
+    const oldImported = parseImportData(oldBackup)!;
+    expect(oldImported.races).toHaveLength(DEFAULT_RACES.length);
+    expect(oldImported.snapshots).toBeNull();
+  });
+});

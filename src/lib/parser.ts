@@ -60,6 +60,11 @@ export function parseShutubaText(rawText: string, meta: RaceMeta): Race {
   let pendingName: string | null = null;
   let pendingJockey = "未定";
   let pendingOdds: number | null = null;
+  let pendingSexAge: string | undefined;
+  let pendingWeightCarried: number | undefined;
+  let pendingTrainer: string | undefined;
+  let pendingBodyWeight: number | undefined;
+  let pendingBodyWeightDiff: number | undefined;
 
   const isSexAgeLine = (line: string) => /^(?:牡|牝|セ|せん)\d{1,2}$/.test(line);
   const isDatabaseLine = (line: string) => line.endsWith("のデータベース");
@@ -80,16 +85,44 @@ export function parseShutubaText(rawText: string, meta: RaceMeta): Race {
         name: pendingName,
         jockey: pendingJockey || "未定",
         odds: pendingOdds !== null ? Math.max(1.0, pendingOdds) : 10.0,
+        sexAge: pendingSexAge,
+        weightCarried: pendingWeightCarried,
+        trainer: pendingTrainer,
+        bodyWeight: pendingBodyWeight,
+        bodyWeightDiff: pendingBodyWeightDiff,
       }),
     );
     pendingName = null;
     pendingJockey = "未定";
     pendingOdds = null;
+    pendingSexAge = undefined;
+    pendingWeightCarried = undefined;
+    pendingTrainer = undefined;
+    pendingBodyWeight = undefined;
+    pendingBodyWeightDiff = undefined;
   };
 
   for (const line of rawLines) {
-    if (isNoiseLine(line) || isSexAgeLine(line) || isDatabaseLine(line) || isHeaderLine(line))
+    if (isSexAgeLine(line)) {
+      if (pendingName) pendingSexAge = line;
       continue;
+    }
+    if (isNoiseLine(line) || isDatabaseLine(line) || isHeaderLine(line)) continue;
+
+    // 厩舎行（例: 美浦・田中 / 栗東・佐藤）
+    const trainerMatch = line.match(/^(?:美浦|栗東)[・\s](.+)$/);
+    if (pendingName && trainerMatch) {
+      pendingTrainer = trainerMatch[1].trim();
+      continue;
+    }
+
+    // 馬体重行（例: 480(+4) / 480kg(-2)）
+    const bodyWeightMatch = line.match(/^(\d{3})(?:kg)?\(([+-]?\d+)\)$/);
+    if (pendingName && bodyWeightMatch) {
+      pendingBodyWeight = Number(bodyWeightMatch[1]);
+      pendingBodyWeightDiff = Number(bodyWeightMatch[2]);
+      continue;
+    }
 
     if (isPopularityLine(line)) {
       flushPending();
@@ -102,6 +135,7 @@ export function parseShutubaText(rawText: string, meta: RaceMeta): Race {
     );
     if (pendingName && jockeyOddsMatch) {
       pendingJockey = jockeyOddsMatch[1].trim() || "未定";
+      pendingWeightCarried = Number(jockeyOddsMatch[2]);
       pendingOdds = Number(jockeyOddsMatch[3]);
       continue;
     }
@@ -125,7 +159,19 @@ export function parseShutubaText(rawText: string, meta: RaceMeta): Race {
           Number(m[1]),
         );
         const odds = nums.length >= 2 ? Math.max(1.0, nums[nums.length - 2]) : 10.0;
-        horses.push(defaultHorse({ num, name, odds }));
+        const weightCarried = nums.find((n) => n >= 48 && n <= 65 && n !== odds);
+        const bodyWeightMatch = rest.match(/(\d{3})(?:kg)?\(([+-]?\d+)\)/);
+        horses.push(
+          defaultHorse({
+            num,
+            name,
+            odds,
+            sexAge: sexAgeMatch ? sexAgeMatch[1] : undefined,
+            weightCarried,
+            bodyWeight: bodyWeightMatch ? Number(bodyWeightMatch[1]) : undefined,
+            bodyWeightDiff: bodyWeightMatch ? Number(bodyWeightMatch[2]) : undefined,
+          }),
+        );
         continue;
       }
     }
