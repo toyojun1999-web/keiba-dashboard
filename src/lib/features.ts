@@ -67,10 +67,13 @@ export function calcFundamental(
     score:
       recent.length > 0
         ? weightedAverage(recent.map((p, i) => ({ score: runScore(p), weight: 5 - i })))
-        : NEUTRAL,
+        : clampScore(horse.recentForm),
     weight: featureWeights.recentForm,
     hasData: recent.length > 0,
-    detail: recent.length > 0 ? `直近${recent.length}走から計算` : "過去走データなし（中立値）",
+    detail:
+      recent.length > 0
+        ? `直近${recent.length}走から計算`
+        : "過去走データなし（手入力の近走評価を使用）",
   });
 
   // 距離適性: 距離差で減衰させて加重
@@ -85,13 +88,13 @@ export function calcFundamental(
               weight: Math.exp(-Math.abs(p.distance - race.distance) / 400),
             })),
           )
-        : NEUTRAL,
+        : clampScore(horse.distanceFit),
     weight: featureWeights.distanceFit,
     hasData: own.length > 0,
     detail:
       own.length > 0
         ? `${race.distance}m付近の成績を重視（${own.length}走）`
-        : "過去走データなし（中立値）",
+        : "過去走データなし（手入力の距離適性を使用）",
   });
 
   // コース・馬場適性: 同競馬場・同馬場を重視し、一致が少ないほど中立へ寄せる
@@ -137,7 +140,7 @@ export function calcFundamental(
 
   // 騎手評価: 蓄積データ内の勝率・複勝率を縮小推定（事前分布へ寄せる）
   const jockeyRuns = before.filter((p) => p.jockey && p.jockey === horse.jockey);
-  let jockeyScore = NEUTRAL;
+  let jockeyScore = clampScore(horse.jockeyScore);
   if (jockeyRuns.length > 0) {
     const priorN = 20;
     const wins = jockeyRuns.filter((p) => p.finish === 1).length;
@@ -155,7 +158,7 @@ export function calcFundamental(
     detail:
       jockeyRuns.length > 0
         ? `蓄積データ内 ${jockeyRuns.length}走（縮小推定）`
-        : "騎手の過去走データなし（中立値）",
+        : "騎手の過去走データなし（手入力の騎手評価を使用）",
   });
 
   // 斤量・馬体重変化

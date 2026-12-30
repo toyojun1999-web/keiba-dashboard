@@ -139,11 +139,11 @@ describe("features", () => {
     ],
   };
 
-  it("missing past data yields neutral scores and zero completeness", () => {
+  it("missing past data falls back to manual scores with zero completeness", () => {
     const result = calcFundamental(race, race.horses[0], [], DEFAULT_FEATURE_WEIGHTS);
     expect(result.dataCompleteness).toBe(0);
     const recent = result.elements.find((e) => e.key === "recentForm")!;
-    expect(recent.score).toBe(50);
+    expect(recent.score).toBe(80); // 手入力の近走評価
     expect(recent.hasData).toBe(false);
   });
 
@@ -377,5 +377,76 @@ describe("storage and backup phase2", () => {
     const oldImported = parseImportData(oldBackup)!;
     expect(oldImported.races).toHaveLength(DEFAULT_RACES.length);
     expect(oldImported.snapshots).toBeNull();
+  });
+});
+
+describe("race entry csv import", () => {
+  const sample = [
+    "race_id,date,postTime,course,raceNo,raceName,distance,surface,id,num,name,jockey,odds,recentForm,distanceFit,jockeyScore",
+    "r_20261228_nakayama_10r,2026-12-28,14:50,中山,10R,未設定（中山ダ1800m）,1800,ダ,h14,14,ミスターキャンベラ,横山武,1.8,94,96,90",
+    "r_20261228_nakayama_10r,2026-12-28,14:50,中山,10R,未設定（中山ダ1800m）,1800,ダ,h18,18,ロングウェイホーム,モレイ,6.8,76,78,94",
+    "r_20261228_nakayama_10r,2026-12-28,14:50,中山,10R,未設定（中山ダ1800m）,1800,ダ,h2,2,ヴァナルガンド,菊沢,209.3,66,80,58",
+  ].join("\n");
+
+  it("detects race entry csv separately from past performance csv", async () => {
+    const { detectCsvKind } = await import("../src/lib/csv");
+    expect(detectCsvKind(sample)).toBe("race");
+    expect(
+      detectCsvKind("馬名,日付,競馬場,馬場,距離,着順,頭数\nテスト馬,2026-11-29,東京,芝,2400,2,16"),
+    ).toBe("past");
+  });
+
+  it("parses race_id format into a race with manual scores", async () => {
+    const { parseRaceEntryCsv } = await import("../src/lib/csv");
+    const { races, errors } = parseRaceEntryCsv(sample);
+    expect(errors).toEqual([]);
+    expect(races).toHaveLength(1);
+    expect(races[0].id).toBe("r_20261228_nakayama_10r");
+    expect(races[0].course).toBe("中山");
+    expect(races[0].raceNo).toBe("10R");
+    expect(races[0].surface).toBe("ダ");
+    expect(races[0].distance).toBe(1800);
+    expect(races[0].horses).toHaveLength(3);
+    // 馬番順に並ぶ
+    expect(races[0].horses.map((h) => h.num)).toEqual([2, 14, 18]);
+    const fav = races[0].horses.find((h) => h.num === 14)!;
+    expect(fav.recentForm).toBe(94);
+    expect(fav.distanceFit).toBe(96);
+    expect(fav.jockeyScore).toBe(90);
+  });
+
+  it("manual scores drive fundamental score and predictions without past data", async () => {
+    const { parseRaceEntryCsv } = await import("../src/lib/csv");
+    const { races } = parseRaceEntryCsv(sample);
+    const preds = buildPredictions(
+      races[0],
+      DEFAULT_WEIGHTS,
+      DEFAULT_FEATURE_WEIGHTS,
+      { a: 1.0, b: 0.3 },
+      [],
+    );
+    expect(preds[0].horse.name).toBe("ミスターキャンベラ");
+    expect(preds.reduce((s, p) => s + p.modelProb, 0)).toBeCloseTo(1, 10);
+    const fav = preds.find((p) => p.horse.num === 14)!;
+    const longshot = preds.find((p) => p.horse.num === 2)!;
+    expect(fav.fundamental.score).toBeGreaterThan(longshot.fundamental.score);
+    expect(fav.fundamental.dataCompleteness).toBe(0);
+    const recent = fav.fundamental.elements.find((e) => e.key === "recentForm")!;
+    expect(recent.score).toBe(94);
+    expect(recent.hasData).toBe(false);
+  });
+
+  it("defaults missing scores to 80 and reports bad rows", async () => {
+    const { parseRaceEntryCsv } = await import("../src/lib/csv");
+    const text = [
+      "race_id,date,course,raceNo,distance,surface,num,name,jockey,odds",
+      "r1,2026-12-28,中山,10R,1800,ダ,1,テスト馬,騎手A,3.5",
+      "r1,2026-12-28,中山,10R,1800,ダ,2,,騎手B,0.5",
+    ].join("\n");
+    const { races, errors } = parseRaceEntryCsv(text);
+    expect(races[0].horses).toHaveLength(1);
+    expect(races[0].horses[0].recentForm).toBe(80);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("3行目");
   });
 });
