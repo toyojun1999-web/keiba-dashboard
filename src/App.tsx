@@ -1,20 +1,68 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { DEFAULT_RACES, DEFAULT_WEIGHTS } from "./data/defaultRaces";
+import {
+  DEFAULT_BANKROLL,
+  DEFAULT_FEATURE_WEIGHTS,
+  DEFAULT_MODEL_PARAMS,
+  DEFAULT_RACES,
+  DEFAULT_WEIGHTS,
+  MODEL_VERSION,
+} from "./data/defaultRaces";
+import {
+  PAST_CSV_TEMPLATE,
+  mergePastPerformances,
+  parsePastPerformanceCsv,
+  type CsvImportResult,
+} from "./lib/csv";
 import { createId, parseShutubaText } from "./lib/parser";
-import { getMark, rankHorses } from "./lib/scoring";
-import { loadState, saveRaces, saveWeights } from "./lib/storage";
+import { buildPredictions, type HorsePrediction } from "./lib/prediction";
+import { kellyAmount, placeCountForField } from "./lib/probability";
+import { getMark } from "./lib/scoring";
+import {
+  addSnapshot,
+  deleteSnapshot,
+  loadState,
+  savePastPerformances,
+  saveRaces,
+  saveResults,
+  saveSnapshots,
+  saveSetting,
+  saveWeights,
+} from "./lib/storage";
 import { createBackup, mergeRaces, parseImportData } from "./lib/validation";
-import type { Horse, Page, Race, RaceMeta, Weights } from "./types";
+import {
+  brierScore,
+  calibrationBins,
+  collectVerifiedRaces,
+  estimateParams,
+  expectedValueStats,
+  logLoss,
+  oddsBandStats,
+  topPickStats,
+  walkForward,
+} from "./lib/verification";
+import type {
+  FeatureWeights,
+  Horse,
+  ModelParams,
+  Page,
+  PastPerformance,
+  PredictionSnapshot,
+  Race,
+  RaceMeta,
+  RaceResult,
+  Weights,
+} from "./types";
 
 const NAV_ITEMS: { page: Page; label: string; shortLabel: string }[] = [
   { page: "dashboard", label: "レース一覧", shortLabel: "レース一覧" },
   { page: "detail", label: "詳細・予想", shortLabel: "詳細・予想" },
   { page: "import", label: "出馬表コピペ", shortLabel: "コピペ" },
+  { page: "verification", label: "検証", shortLabel: "検証" },
   { page: "settings", label: "重み設定", shortLabel: "重み設定" },
 ];
 
-function downloadJson(filename: string, data: unknown) {
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+function downloadText(filename: string, text: string, type = "application/json") {
+  const blob = new Blob([text], { type });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -23,16 +71,27 @@ function downloadJson(filename: string, data: unknown) {
   URL.revokeObjectURL(url);
 }
 
+const pct = (v: number, digits = 1) => `${(v * 100).toFixed(digits)}%`;
+const signedPct = (v: number, digits = 1) => `${v >= 0 ? "+" : ""}${(v * 100).toFixed(digits)}%`;
+const fmtNum = (v: number | null, digits = 3) => (v === null ? "-" : v.toFixed(digits));
+
 export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
   const [races, setRaces] = useState<Race[]>([]);
   const [weights, setWeights] = useState<Weights>(DEFAULT_WEIGHTS);
+  const [pastPerformances, setPastPerformances] = useState<PastPerformance[]>([]);
+  const [results, setResults] = useState<RaceResult[]>([]);
+  const [snapshots, setSnapshots] = useState<PredictionSnapshot[]>([]);
+  const [featureWeights, setFeatureWeights] = useState<FeatureWeights>(DEFAULT_FEATURE_WEIGHTS);
+  const [modelParams, setModelParams] = useState<ModelParams>(DEFAULT_MODEL_PARAMS);
+  const [bankroll, setBankroll] = useState<number>(DEFAULT_BANKROLL);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [notice, setNotice] = useState("");
   const [selectedRaceId, setSelectedRaceId] = useState("");
   const [courseFilter, setCourseFilter] = useState("すべて");
   const [surfaceFilter, setSurfaceFilter] = useState("すべて");
+  const [breakdownHorseId, setBreakdownHorseId] = useState("");
   const [newHorse, setNewHorse] = useState({
     name: "",
     jockey: "",
@@ -53,6 +112,15 @@ export default function App() {
   });
   const [previewRace, setPreviewRace] = useState<Race | null>(null);
   const [pasteError, setPasteError] = useState("");
+  const [csvText, setCsvText] = useState("");
+  const [csvPreview, setCsvPreview] = useState<CsvImportResult | null>(null);
+  const [resultForm, setResultForm] = useState<{
+    finish: string[];
+    winPayout: string;
+    placePayouts: string[];
+  }>({ finish: ["", "", "", "", ""], winPayout: "", placePayouts: ["", "", ""] });
+  const [resultError, setResultError] = useState("");
+  const [evThreshold, setEvThreshold] = useState(0.1);
   const saveTimer = useRef<number | null>(null);
 
   useEffect(() => {
@@ -62,6 +130,12 @@ export default function App() {
         if (cancelled) return;
         setRaces(state.races);
         setWeights(state.weights);
+        setPastPerformances(state.pastPerformances);
+        setResults(state.results);
+        setSnapshots(state.snapshots);
+        setFeatureWeights(state.featureWeights);
+        setModelParams(state.modelParams);
+        setBankroll(state.bankroll);
         setSelectedRaceId(state.races[0]?.id || "");
         if (state.migratedFromLocalStorage) {
           setNotice("旧版の保存データをIndexedDBへ移行しました。");
@@ -100,6 +174,31 @@ export default function App() {
     saveWeights(weights).catch((error: unknown) => console.error(error));
   }, [weights, loaded]);
 
+  useEffect(() => {
+    if (!loaded) return;
+    savePastPerformances(pastPerformances).catch((error: unknown) => console.error(error));
+  }, [pastPerformances, loaded]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    saveResults(results).catch((error: unknown) => console.error(error));
+  }, [results, loaded]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    saveSetting("featureWeights", featureWeights).catch((e: unknown) => console.error(e));
+  }, [featureWeights, loaded]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    saveSetting("modelParams", modelParams).catch((e: unknown) => console.error(e));
+  }, [modelParams, loaded]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    saveSetting("bankroll", bankroll).catch((e: unknown) => console.error(e));
+  }, [bankroll, loaded]);
+
   const courses = useMemo(
     () => ["すべて", ...Array.from(new Set(races.map((r) => r.course)))],
     [races],
@@ -120,10 +219,55 @@ export default function App() {
     [races, selectedRaceId],
   );
 
-  const rankedHorses = useMemo(
-    () => (selectedRace ? rankHorses(selectedRace.horses, weights) : []),
-    [selectedRace, weights],
+  const predictions = useMemo<HorsePrediction[]>(
+    () =>
+      selectedRace
+        ? buildPredictions(selectedRace, weights, featureWeights, modelParams, pastPerformances)
+        : [],
+    [selectedRace, weights, featureWeights, modelParams, pastPerformances],
   );
+
+  const predictRace = (race: Race) =>
+    buildPredictions(race, weights, featureWeights, modelParams, pastPerformances);
+
+  const raceSnapshots = useMemo(
+    () =>
+      selectedRace
+        ? snapshots
+            .filter((s) => s.raceId === selectedRace.id)
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        : [],
+    [snapshots, selectedRace],
+  );
+
+  const selectedResult = useMemo(
+    () => (selectedRace ? results.find((r) => r.raceId === selectedRace.id) : undefined),
+    [results, selectedRace],
+  );
+
+  // レース切替時に結果入力フォームへ既存結果を反映する
+  useEffect(() => {
+    const existing = results.find((r) => r.raceId === selectedRaceId);
+    if (existing) {
+      const finish = [...existing.finishOrder, "", "", "", "", ""].slice(0, 5);
+      setResultForm({
+        finish,
+        winPayout: existing.payouts?.win?.[existing.finishOrder[0]]
+          ? String(existing.payouts.win[existing.finishOrder[0]])
+          : "",
+        placePayouts: [0, 1, 2].map((i) => {
+          const v = existing.payouts?.place?.[existing.finishOrder[i]];
+          return v ? String(v) : "";
+        }),
+      });
+    } else {
+      setResultForm({ finish: ["", "", "", "", ""], winPayout: "", placePayouts: ["", "", ""] });
+    }
+    setResultError("");
+    setBreakdownHorseId("");
+    // results の変更では再反映しない（入力中の上書き防止）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedRaceId]);
 
   const totalWeight =
     weights.odds + weights.recentForm + weights.distanceFit + weights.jockeyScore;
@@ -204,6 +348,128 @@ export default function App() {
     setPage("detail");
   };
 
+  const handleFixSnapshot = async () => {
+    if (!selectedRace || predictions.length === 0) return;
+    const snapshot: PredictionSnapshot = {
+      id: createId("snap"),
+      raceId: selectedRace.id,
+      raceName: `${selectedRace.course} ${selectedRace.raceNo} ${selectedRace.name}`,
+      raceDate: selectedRace.date,
+      createdAt: new Date().toISOString(),
+      modelVersion: MODEL_VERSION,
+      params: { ...modelParams },
+      weights: { ...weights },
+      featureWeights: { ...featureWeights },
+      entries: predictions.map((p) => ({
+        horseId: p.horse.id,
+        num: p.horse.num,
+        name: p.horse.name,
+        odds: p.horse.odds,
+        score: p.score,
+        fundamentalScore: p.fundamental.score,
+        marketProb: p.marketProb,
+        modelProb: p.modelProb,
+        placeProb: p.placeProb,
+        expectedValue: p.expectedValue,
+        dataCompleteness: p.fundamental.dataCompleteness,
+      })),
+    };
+    try {
+      await addSnapshot(snapshot);
+      setSnapshots((prev) => [...prev, snapshot]);
+      setNotice(
+        `予想を固定しました（${new Date(snapshot.createdAt).toLocaleString("ja-JP")}）。固定後の編集はできません。`,
+      );
+    } catch (error) {
+      console.error(error);
+      alert("スナップショットの保存に失敗しました。");
+    }
+  };
+
+  const handleDeleteSnapshot = async (snapshot: PredictionSnapshot) => {
+    if (
+      !confirm(
+        `${new Date(snapshot.createdAt).toLocaleString("ja-JP")} に固定した予想を削除しますか？検証対象からも外れます。`,
+      )
+    )
+      return;
+    try {
+      await deleteSnapshot(snapshot.id);
+      setSnapshots((prev) => prev.filter((s) => s.id !== snapshot.id));
+    } catch (error) {
+      console.error(error);
+      alert("スナップショットの削除に失敗しました。");
+    }
+  };
+
+  const handleSaveResult = (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedRace) return;
+    const finishOrder = resultForm.finish.filter((v) => v !== "");
+    if (finishOrder.length < 1) {
+      setResultError("少なくとも1着馬を選択してください。");
+      return;
+    }
+    if (new Set(finishOrder).size !== finishOrder.length) {
+      setResultError("着順に同じ馬が重複しています。");
+      return;
+    }
+    const parsePayout = (v: string): number | null | undefined => {
+      if (v.trim() === "") return undefined;
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 100) return null;
+      return n;
+    };
+    const winPayout = parsePayout(resultForm.winPayout);
+    if (winPayout === null) {
+      setResultError("単勝払戻は100円以上の数値で入力してください（100円あたり）。");
+      return;
+    }
+    const placePayouts: Record<string, number> = {};
+    for (let i = 0; i < 3; i++) {
+      const v = parsePayout(resultForm.placePayouts[i]);
+      if (v === null) {
+        setResultError("複勝払戻は100円以上の数値で入力してください（100円あたり）。");
+        return;
+      }
+      if (v !== undefined && finishOrder[i]) placePayouts[finishOrder[i]] = v;
+    }
+    const result: RaceResult = {
+      raceId: selectedRace.id,
+      finishOrder,
+      payouts: {
+        win: winPayout !== undefined ? { [finishOrder[0]]: winPayout } : undefined,
+        place: Object.keys(placePayouts).length > 0 ? placePayouts : undefined,
+      },
+      recordedAt: new Date().toISOString(),
+    };
+    setResults((prev) => [...prev.filter((r) => r.raceId !== result.raceId), result]);
+    setResultError("");
+    setNotice("結果を保存しました。検証画面に反映されます（スナップショット固定済みのレースが対象）。");
+  };
+
+  const handleDeleteResult = () => {
+    if (!selectedRace) return;
+    if (!confirm("このレースの結果入力を削除しますか？")) return;
+    setResults((prev) => prev.filter((r) => r.raceId !== selectedRace.id));
+    setResultForm({ finish: ["", "", "", "", ""], winPayout: "", placePayouts: ["", "", ""] });
+  };
+
+  const handleParseCsv = () => {
+    setCsvPreview(parsePastPerformanceCsv(csvText));
+  };
+
+  const handleImportCsv = () => {
+    if (!csvPreview || csvPreview.records.length === 0) return;
+    const { merged, added } = mergePastPerformances(pastPerformances, csvPreview.records);
+    setPastPerformances(merged);
+    setCsvPreview(null);
+    setCsvText("");
+    setNotice(
+      `過去走を${added}件取り込みました（重複${csvPreview.records.length - added}件は除外、合計${merged.length}件）。`,
+    );
+  };
+
   const handleImportJSON = async (file: File | undefined) => {
     if (!file) return;
     try {
@@ -215,6 +481,30 @@ export default function App() {
       }
       setRaces((prev) => mergeRaces(prev, imported.races));
       if (imported.weights) setWeights(imported.weights);
+      if (imported.pastPerformances) {
+        setPastPerformances((prev) => mergePastPerformances(prev, imported.pastPerformances!).merged);
+      }
+      if (imported.results) {
+        setResults((prev) => {
+          const map = new Map(prev.map((r) => [r.raceId, r]));
+          imported.results!.forEach((r) => map.set(r.raceId, r));
+          return Array.from(map.values());
+        });
+      }
+      if (imported.snapshots) {
+        setSnapshots((prev) => {
+          const map = new Map(prev.map((s) => [s.id, s]));
+          imported.snapshots!.forEach((s) => map.set(s.id, s));
+          return Array.from(map.values());
+        });
+        // 取り込んだスナップショットもIndexedDBへ保存する
+        const current = new Map(snapshots.map((s) => [s.id, s]));
+        imported.snapshots.forEach((s) => current.set(s.id, s));
+        await saveSnapshots(Array.from(current.values()));
+      }
+      if (imported.featureWeights) setFeatureWeights(imported.featureWeights);
+      if (imported.modelParams) setModelParams(imported.modelParams);
+      if (imported.bankroll !== null) setBankroll(imported.bankroll);
       setSelectedRaceId(imported.races[0].id);
       alert(`${imported.races.length}件のレースデータを追加（同一IDは更新）しました。`);
     } catch {
@@ -223,7 +513,8 @@ export default function App() {
   };
 
   const handleResetData = () => {
-    if (!confirm("サンプルデータと重み設定を初期状態に戻しますか？")) return;
+    if (!confirm("サンプルデータと重み設定を初期状態に戻しますか？（過去走・結果・スナップショットは残ります）"))
+      return;
     setRaces(structuredClone(DEFAULT_RACES));
     setWeights({ ...DEFAULT_WEIGHTS });
     setSelectedRaceId(DEFAULT_RACES[0].id);
@@ -237,6 +528,10 @@ export default function App() {
       </div>
     );
   }
+
+  const breakdown =
+    predictions.find((p) => p.horse.id === breakdownHorseId) || predictions[0] || null;
+  const placeCount = selectedRace ? placeCountForField(selectedRace.horses.length) : 3;
 
   return (
     <div className="min-h-screen pb-20 md:pb-8">
@@ -311,7 +606,7 @@ export default function App() {
               </div>
               <div className="text-xs text-slate-500">
                 表示中: <span className="font-bold text-slate-700">{filteredRaces.length}</span>{" "}
-                レース
+                レース / 過去走 {pastPerformances.length}件
               </div>
             </div>
 
@@ -336,7 +631,9 @@ export default function App() {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {filteredRaces.map((race) => {
-                  const topHorse = rankHorses(race.horses, weights)[0];
+                  const top = predictRace(race)[0];
+                  const fixed = snapshots.some((s) => s.raceId === race.id);
+                  const hasResult = results.some((r) => r.raceId === race.id);
                   return (
                     <article
                       key={race.id}
@@ -344,13 +641,23 @@ export default function App() {
                       className="bg-white rounded-xl shadow-sm border border-slate-200 p-4 hover:border-emerald-500 hover:shadow-md transition cursor-pointer"
                     >
                       <div className="flex items-center justify-between gap-2 mb-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-xs font-semibold px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
                             {race.course} {race.raceNo}
                           </span>
                           <span className="text-xs font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700">
                             {race.postTime || "--:--"}発走
                           </span>
+                          {fixed && (
+                            <span className="text-xs font-semibold px-2 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200">
+                              予想固定済み
+                            </span>
+                          )}
+                          {hasResult && (
+                            <span className="text-xs font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                              結果入力済み
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-2">
                           <span className="text-xs text-slate-500">{race.date}</span>
@@ -371,22 +678,24 @@ export default function App() {
                         {race.surface}
                         {race.distance}m / 出走 {race.horses.length}頭
                       </p>
-                      {topHorse && (
+                      {top && (
                         <div className="bg-slate-50 rounded-lg p-2.5 flex items-center justify-between border border-slate-100">
                           <div className="flex items-center gap-2">
                             <span className="w-6 h-6 rounded-full bg-rose-100 text-rose-700 border border-rose-300 text-xs font-bold flex items-center justify-center">
                               ◎
                             </span>
                             <div>
-                              <div className="text-sm font-semibold">{topHorse.name}</div>
+                              <div className="text-sm font-semibold">{top.horse.name}</div>
                               <div className="text-[11px] text-slate-500">
-                                単勝 {Number(topHorse.odds).toFixed(1)}倍 / {topHorse.jockey}
+                                単勝 {Number(top.horse.odds).toFixed(1)}倍 / {top.horse.jockey}
                               </div>
                             </div>
                           </div>
                           <div className="text-right">
-                            <div className="text-xs text-slate-500">予想スコア</div>
-                            <div className="text-lg font-bold text-emerald-700">{topHorse.score}</div>
+                            <div className="text-xs text-slate-500">
+                              推定勝率 {pct(top.modelProb)} / 期待値 {signedPct(top.expectedValue)}
+                            </div>
+                            <div className="text-lg font-bold text-emerald-700">{top.score}</div>
                           </div>
                         </div>
                       )}
@@ -437,18 +746,21 @@ export default function App() {
               </div>
 
               <div className="space-y-2.5 mt-4">
-                <h3 className="text-sm font-bold text-slate-700">予想スコアランキング（棒グラフ）</h3>
-                {rankedHorses.map((h, idx) => {
+                <h3 className="text-sm font-bold text-slate-700">
+                  推定勝率ランキング（印は推定勝率順）
+                </h3>
+                {predictions.map((p, idx) => {
                   const mark = getMark(idx);
+                  const maxProb = predictions[0]?.modelProb || 1;
                   return (
-                    <div key={h.id} className="flex items-center gap-2 text-sm">
+                    <div key={p.horse.id} className="flex items-center gap-2 text-sm">
                       <span
                         className={`w-6 h-6 rounded-full border text-xs font-bold flex items-center justify-center shrink-0 ${mark.cls}`}
                       >
                         {mark.label}
                       </span>
                       <span className="w-36 truncate font-medium">
-                        {h.num}. {h.name}
+                        {p.horse.num}. {p.horse.name}
                       </span>
                       <div className="flex-1 bg-slate-100 rounded-full h-4 overflow-hidden">
                         <div
@@ -461,18 +773,62 @@ export default function App() {
                                   ? "bg-sky-500"
                                   : "bg-emerald-500"
                           }`}
-                          style={{ width: `${Math.min(100, h.score)}%` }}
+                          style={{ width: `${Math.min(100, (p.modelProb / maxProb) * 100)}%` }}
                         />
                       </div>
-                      <span className="w-12 text-right font-bold text-slate-700">{h.score}</span>
+                      <span className="w-16 text-right font-bold text-slate-700">
+                        {pct(p.modelProb)}
+                      </span>
                     </div>
                   );
                 })}
+                <p className="text-[11px] text-slate-500">
+                  推定勝率は市場勝率（オッズ由来）を基礎スコアで補正した値です。期待値が正でも勝ちが保証されるわけではなく、モデルが正しい場合の目安です。複勝率は{placeCount}着以内の推定値です。
+                </p>
               </div>
+
+              <div className="flex flex-wrap items-center gap-2 mt-4">
+                <button
+                  type="button"
+                  onClick={() => void handleFixSnapshot()}
+                  className="bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+                >
+                  予想を固定（スナップショット保存）
+                </button>
+                <span className="text-xs text-slate-500">
+                  固定時刻とその時点のオッズ・推定勝率を保存します。固定後の編集はできません（削除のみ可）。
+                </span>
+              </div>
+              {raceSnapshots.length > 0 && (
+                <ul className="mt-3 space-y-1.5">
+                  {raceSnapshots.map((s) => {
+                    const topEntry = [...s.entries].sort((a, b) => b.modelProb - a.modelProb)[0];
+                    return (
+                      <li
+                        key={s.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-100 bg-sky-50 px-3 py-2 text-xs text-slate-700"
+                      >
+                        <span>
+                          固定: {new Date(s.createdAt).toLocaleString("ja-JP")} / ◎ {topEntry?.name}
+                          （推定勝率 {topEntry ? pct(topEntry.modelProb) : "-"}、オッズ{" "}
+                          {topEntry?.odds.toFixed(1)}倍）/ a={s.params.a} b={s.params.b}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteSnapshot(s)}
+                          className="text-rose-600 hover:text-rose-800 hover:bg-rose-50 px-2 py-0.5 rounded border border-rose-200"
+                        >
+                          削除
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </div>
 
             <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-x-auto">
-              <table className="w-full text-sm text-left">
+              <table className="w-full min-w-[880px] text-sm text-left">
                 <thead className="bg-slate-100 text-slate-600 text-xs">
                   <tr>
                     <th className="px-3 py-2.5">印</th>
@@ -480,18 +836,29 @@ export default function App() {
                     <th className="px-3 py-2.5">馬名</th>
                     <th className="px-3 py-2.5">騎手</th>
                     <th className="px-3 py-2.5 text-right">単勝オッズ</th>
-                    <th className="px-3 py-2.5 text-right">近走</th>
-                    <th className="px-3 py-2.5 text-right">距離適性</th>
-                    <th className="px-3 py-2.5 text-right">騎手評価</th>
+                    <th className="px-3 py-2.5 text-right">推定勝率</th>
+                    <th className="px-3 py-2.5 text-right">市場勝率</th>
+                    <th className="px-3 py-2.5 text-right">差</th>
+                    <th className="px-3 py-2.5 text-right">期待値</th>
+                    <th className="px-3 py-2.5 text-right">複勝率</th>
+                    <th className="px-3 py-2.5 text-right">ケリー目安</th>
+                    <th className="px-3 py-2.5 text-right">充足度</th>
                     <th className="px-3 py-2.5 text-right">スコア</th>
                     <th className="px-3 py-2.5 text-center">操作</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {rankedHorses.map((h, idx) => {
+                  {predictions.map((p, idx) => {
                     const mark = getMark(idx);
+                    const completeness = p.fundamental.dataCompleteness;
                     return (
-                      <tr key={h.id} className="hover:bg-slate-50">
+                      <tr
+                        key={p.horse.id}
+                        onClick={() => setBreakdownHorseId(p.horse.id)}
+                        className={`hover:bg-slate-50 cursor-pointer ${
+                          breakdown?.horse.id === p.horse.id ? "bg-emerald-50" : ""
+                        }`}
+                      >
                         <td className="px-3 py-2.5">
                           <span
                             className={`inline-flex w-6 h-6 rounded-full border text-xs font-bold items-center justify-center ${mark.cls}`}
@@ -499,20 +866,71 @@ export default function App() {
                             {mark.label}
                           </span>
                         </td>
-                        <td className="px-3 py-2.5 text-slate-500">{h.num}</td>
-                        <td className="px-3 py-2.5 font-semibold">{h.name}</td>
-                        <td className="px-3 py-2.5 text-slate-600">{h.jockey}</td>
-                        <td className="px-3 py-2.5 text-right">{Number(h.odds).toFixed(1)}</td>
-                        <td className="px-3 py-2.5 text-right">{h.recentForm}</td>
-                        <td className="px-3 py-2.5 text-right">{h.distanceFit}</td>
-                        <td className="px-3 py-2.5 text-right">{h.jockeyScore}</td>
+                        <td className="px-3 py-2.5 text-slate-500">{p.horse.num}</td>
+                        <td className="px-3 py-2.5 font-semibold">
+                          {p.horse.name}
+                          {p.horse.sexAge && (
+                            <span className="ml-1 text-xs font-normal text-slate-500">
+                              {p.horse.sexAge}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-600">
+                          {p.horse.jockey}
+                          {p.horse.weightCarried !== undefined && (
+                            <span className="ml-1 text-xs text-slate-400">
+                              {p.horse.weightCarried.toFixed(1)}kg
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-right">{Number(p.horse.odds).toFixed(1)}</td>
+                        <td className="px-3 py-2.5 text-right font-bold">{pct(p.modelProb)}</td>
+                        <td className="px-3 py-2.5 text-right text-slate-600">
+                          {pct(p.marketProb)}
+                        </td>
+                        <td
+                          className={`px-3 py-2.5 text-right ${
+                            p.edge > 0 ? "text-emerald-700" : "text-slate-500"
+                          }`}
+                        >
+                          {signedPct(p.edge)}
+                        </td>
+                        <td
+                          className={`px-3 py-2.5 text-right font-semibold ${
+                            p.expectedValue > 0 ? "text-emerald-700" : "text-slate-500"
+                          }`}
+                        >
+                          {signedPct(p.expectedValue)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right text-slate-600">
+                          {pct(p.placeProb)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right text-slate-600">
+                          {kellyAmount(p.modelProb, p.horse.odds, bankroll) > 0
+                            ? `${kellyAmount(p.modelProb, p.horse.odds, bankroll).toLocaleString()}円`
+                            : "-"}
+                        </td>
+                        <td
+                          className={`px-3 py-2.5 text-right ${
+                            completeness < 0.3
+                              ? "text-rose-600 font-semibold"
+                              : completeness < 0.7
+                                ? "text-amber-600"
+                                : "text-emerald-700"
+                          }`}
+                        >
+                          {pct(completeness, 0)}
+                        </td>
                         <td className="px-3 py-2.5 text-right font-bold text-emerald-700">
-                          {h.score}
+                          {p.score}
                         </td>
                         <td className="px-3 py-2.5 text-center">
                           <button
                             type="button"
-                            onClick={() => handleDeleteHorse(h)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteHorse(p.horse);
+                            }}
                             className="text-xs text-rose-600 hover:text-rose-800 hover:bg-rose-50 px-2 py-0.5 rounded border border-rose-200 transition"
                           >
                             削除
@@ -523,7 +941,139 @@ export default function App() {
                   })}
                 </tbody>
               </table>
+              <p className="px-3 py-2 text-[11px] text-slate-500 border-t border-slate-100">
+                行をクリックすると評価内訳を表示します。ケリー目安は資金{bankroll.toLocaleString()}
+                円に対する上限2%キャップ付きの仮想目安で、購入を推奨するものではありません。
+              </p>
             </div>
+
+            {breakdown && (
+              <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-4 space-y-3">
+                <h3 className="text-sm font-bold text-slate-700">
+                  評価内訳: {breakdown.horse.num}. {breakdown.horse.name}
+                  <span className="ml-2 text-xs font-normal text-slate-500">
+                    基礎スコア {breakdown.fundamental.score} / 過去走{" "}
+                    {breakdown.fundamental.pastCount}件 / 充足度{" "}
+                    {pct(breakdown.fundamental.dataCompleteness, 0)}
+                  </span>
+                </h3>
+                <div className="space-y-2">
+                  {breakdown.fundamental.elements.map((el) => (
+                    <div key={el.key} className="flex items-center gap-2 text-sm">
+                      <span className="w-32 shrink-0 text-slate-600">{el.label}</span>
+                      <div className="flex-1 bg-slate-100 rounded-full h-3 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${el.hasData ? "bg-emerald-500" : "bg-slate-300"}`}
+                          style={{ width: `${Math.min(100, el.score)}%` }}
+                        />
+                      </div>
+                      <span className="w-12 text-right font-semibold">{el.score.toFixed(0)}</span>
+                      <span className="w-14 text-right text-xs text-slate-400">
+                        重み{el.weight}
+                      </span>
+                      <span className="hidden md:inline flex-1 text-xs text-slate-500">
+                        {el.detail}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                {breakdown.fundamental.dataCompleteness < 0.3 && (
+                  <p className="text-xs text-rose-600">
+                    データ充足度が低いため、推定勝率はほぼ市場勝率に寄っています。過去走CSVを取り込むと基礎スコアが実データで計算されます。
+                  </p>
+                )}
+              </div>
+            )}
+
+            <form
+              onSubmit={handleSaveResult}
+              className="bg-white rounded-xl shadow-sm border border-slate-200 p-4 space-y-3"
+            >
+              <h3 className="text-sm font-bold text-slate-700">
+                結果入力
+                {selectedResult && (
+                  <span className="ml-2 text-xs font-normal text-amber-700">
+                    入力済み（{new Date(selectedResult.recordedAt).toLocaleString("ja-JP")}）
+                  </span>
+                )}
+              </h3>
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+                {[0, 1, 2, 3, 4].map((i) => (
+                  <label key={i} className="text-xs font-medium text-slate-600">
+                    {i + 1}着{i >= 3 ? "（任意）" : ""}
+                    <select
+                      value={resultForm.finish[i]}
+                      onChange={(e) => {
+                        const finish = [...resultForm.finish];
+                        finish[i] = e.target.value;
+                        setResultForm({ ...resultForm, finish });
+                      }}
+                      className="mt-1 w-full border border-slate-300 rounded-lg px-2 py-1.5 text-sm bg-white"
+                    >
+                      <option value="">未選択</option>
+                      {selectedRace.horses.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {h.num}. {h.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                <label className="text-xs font-medium text-slate-600">
+                  単勝払戻（100円あたり・任意）
+                  <input
+                    type="number"
+                    min="100"
+                    step="10"
+                    value={resultForm.winPayout}
+                    onChange={(e) => setResultForm({ ...resultForm, winPayout: e.target.value })}
+                    placeholder="例: 320"
+                    className="mt-1 w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm"
+                  />
+                </label>
+                {[0, 1, 2].map((i) => (
+                  <label key={i} className="text-xs font-medium text-slate-600">
+                    複勝払戻 {i + 1}着（任意）
+                    <input
+                      type="number"
+                      min="100"
+                      step="10"
+                      value={resultForm.placePayouts[i]}
+                      onChange={(e) => {
+                        const placePayouts = [...resultForm.placePayouts];
+                        placePayouts[i] = e.target.value;
+                        setResultForm({ ...resultForm, placePayouts });
+                      }}
+                      placeholder="例: 150"
+                      className="mt-1 w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm"
+                    />
+                  </label>
+                ))}
+              </div>
+              {resultError && <p className="text-sm text-rose-600">{resultError}</p>}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="submit"
+                  className="bg-amber-600 hover:bg-amber-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+                >
+                  結果を保存
+                </button>
+                {selectedResult && (
+                  <button
+                    type="button"
+                    onClick={handleDeleteResult}
+                    className="bg-slate-200 hover:bg-slate-300 text-slate-700 text-sm font-medium px-4 py-2 rounded-lg transition"
+                  >
+                    結果入力を削除
+                  </button>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500">
+                払戻を入力しない場合、回収率は固定時オッズ×100円で近似します。
+              </p>
+            </form>
 
             <form
               onSubmit={handleAddHorse}
@@ -599,7 +1149,7 @@ export default function App() {
               <div>
                 <h2 className="text-lg font-bold text-slate-800">出馬表コピペ → レース追加</h2>
                 <p className="text-xs text-slate-500 mt-1">
-                  netkeibaの「馬名 / 性齢 / ○○のデータベース / 騎手 斤量 オッズ / N人気」形式のコピペに対応しています。
+                  netkeibaの「馬名 / 性齢 / ○○のデータベース / 騎手 斤量 オッズ / N人気」形式のコピペに対応しています。性齢・斤量・厩舎・馬体重も取れる範囲で取り込みます。
                 </p>
               </div>
 
@@ -718,7 +1268,9 @@ export default function App() {
                       <tr>
                         <th className="px-3 py-2">馬番</th>
                         <th className="px-3 py-2">馬名</th>
+                        <th className="px-3 py-2">性齢</th>
                         <th className="px-3 py-2">騎手</th>
+                        <th className="px-3 py-2 text-right">斤量</th>
                         <th className="px-3 py-2 text-right">単勝オッズ</th>
                       </tr>
                     </thead>
@@ -727,7 +1279,11 @@ export default function App() {
                         <tr key={h.id}>
                           <td className="px-3 py-2">{h.num}</td>
                           <td className="px-3 py-2 font-semibold">{h.name}</td>
+                          <td className="px-3 py-2">{h.sexAge || "-"}</td>
                           <td className="px-3 py-2">{h.jockey}</td>
+                          <td className="px-3 py-2 text-right">
+                            {h.weightCarried !== undefined ? h.weightCarried.toFixed(1) : "-"}
+                          </td>
                           <td className="px-3 py-2 text-right">{Number(h.odds).toFixed(1)}</td>
                         </tr>
                       ))}
@@ -736,7 +1292,154 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-4">
+              <div>
+                <h2 className="text-lg font-bold text-slate-800">過去走CSV取り込み</h2>
+                <p className="text-xs text-slate-500 mt-1">
+                  馬名で出走馬と紐付け、近走・距離適性・コース適性・休養・騎手評価を実データから計算します。日本語・英語どちらのヘッダーでも取り込めます。現在 {pastPerformances.length}件保存中。
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadText("past_performances_template.csv", PAST_CSV_TEMPLATE, "text/csv")
+                  }
+                  className="bg-slate-200 hover:bg-slate-300 text-slate-700 text-sm font-medium px-4 py-2 rounded-lg transition"
+                >
+                  テンプレートCSVをダウンロード
+                </button>
+                <label className="bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium px-4 py-2 rounded-lg cursor-pointer transition">
+                  CSVファイルを選ぶ
+                  <input
+                    type="file"
+                    accept=".csv,.tsv,text/csv,text/plain"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        void file.text().then((text) => {
+                          setCsvText(text);
+                          setCsvPreview(parsePastPerformanceCsv(text));
+                        });
+                      }
+                      e.target.value = "";
+                    }}
+                    className="hidden"
+                  />
+                </label>
+                {pastPerformances.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (confirm(`過去走データ${pastPerformances.length}件をすべて削除しますか？`)) {
+                        setPastPerformances([]);
+                      }
+                    }}
+                    className="bg-rose-50 hover:bg-rose-100 text-rose-700 text-sm font-medium px-4 py-2 rounded-lg border border-rose-200 transition"
+                  >
+                    過去走を全削除
+                  </button>
+                )}
+              </div>
+              <textarea
+                rows={6}
+                value={csvText}
+                onChange={(e) => setCsvText(e.target.value)}
+                placeholder={PAST_CSV_TEMPLATE}
+                className="w-full border border-slate-300 rounded-lg p-3 text-sm font-mono"
+              />
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleParseCsv}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+                >
+                  検証してプレビュー
+                </button>
+                {csvPreview && csvPreview.records.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleImportCsv}
+                    className="bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+                  >
+                    ＋ {csvPreview.records.length}件を取り込む（重複は除外）
+                  </button>
+                )}
+              </div>
+              {csvPreview && (
+                <div className="space-y-2 text-sm">
+                  <p className="text-slate-700">
+                    取り込み可能: <span className="font-bold">{csvPreview.records.length}件</span>
+                    {csvPreview.errors.length > 0 && (
+                      <span className="text-rose-600"> / エラー {csvPreview.errors.length}行</span>
+                    )}
+                  </p>
+                  {csvPreview.errors.length > 0 && (
+                    <ul className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 space-y-1 max-h-40 overflow-y-auto">
+                      {csvPreview.errors.slice(0, 50).map((err) => (
+                        <li key={err}>{err}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {csvPreview.records.length > 0 && (
+                    <div className="border border-slate-200 rounded-lg overflow-x-auto">
+                      <table className="w-full min-w-[560px] text-sm text-left">
+                        <thead className="bg-slate-100 text-xs text-slate-600">
+                          <tr>
+                            <th className="px-3 py-2">馬名</th>
+                            <th className="px-3 py-2">日付</th>
+                            <th className="px-3 py-2">競馬場</th>
+                            <th className="px-3 py-2">条件</th>
+                            <th className="px-3 py-2 text-right">着順</th>
+                            <th className="px-3 py-2">騎手</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {csvPreview.records.slice(0, 20).map((r) => (
+                            <tr key={r.id}>
+                              <td className="px-3 py-2 font-semibold">{r.horseName}</td>
+                              <td className="px-3 py-2">{r.date}</td>
+                              <td className="px-3 py-2">
+                                {r.course} {r.raceNo || ""}
+                              </td>
+                              <td className="px-3 py-2">
+                                {r.surface}
+                                {r.distance}m
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                {r.finish}着/{r.fieldSize}頭
+                              </td>
+                              <td className="px-3 py-2">{r.jockey || "-"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      {csvPreview.records.length > 20 && (
+                        <p className="px-3 py-2 text-xs text-slate-500">
+                          ほか{csvPreview.records.length - 20}件
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
+        )}
+
+        {page === "verification" && (
+          <VerificationPanel
+            snapshots={snapshots}
+            results={results}
+            evThreshold={evThreshold}
+            onEvThresholdChange={setEvThreshold}
+            modelParams={modelParams}
+            onAdoptParams={(params) => {
+              setModelParams(params);
+              setNotice(`モデルパラメータを a=${params.a} / b=${params.b} に更新しました。`);
+            }}
+          />
         )}
 
         {page === "settings" && (
@@ -746,6 +1449,9 @@ export default function App() {
                 <h2 className="text-lg font-bold text-slate-800">予想スコアの重み調整</h2>
                 <span className="text-xs text-slate-500">合計比重: {totalWeight}</span>
               </div>
+              <p className="text-xs text-slate-500">
+                従来スコア（参考表示）の重みです。推定勝率は下の基礎スコア重みとモデルパラメータで決まります。
+              </p>
               {(
                 [
                   { key: "odds", label: "単勝オッズ（人気）" },
@@ -773,12 +1479,121 @@ export default function App() {
               ))}
             </div>
 
+            <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-4">
+              <h2 className="text-lg font-bold text-slate-800">基礎スコアの要素別重み</h2>
+              <p className="text-xs text-slate-500">
+                オッズを含まない基礎スコアの構成です。過去走データがない要素は中立値50で計算されます。
+              </p>
+              {(
+                [
+                  { key: "recentForm", label: "近走成績" },
+                  { key: "distanceFit", label: "距離適性" },
+                  { key: "courseFit", label: "コース・馬場適性" },
+                  { key: "rest", label: "休養" },
+                  { key: "jockey", label: "騎手評価" },
+                  { key: "weightChange", label: "斤量・馬体重変化" },
+                  { key: "manual", label: "手入力評価（代替）" },
+                ] as { key: keyof FeatureWeights; label: string }[]
+              ).map((item) => (
+                <div key={item.key} className="space-y-1">
+                  <div className="flex justify-between text-sm">
+                    <span className="font-medium text-slate-700">{item.label}</span>
+                    <span className="font-bold text-emerald-700">
+                      {featureWeights[item.key]}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={featureWeights[item.key]}
+                    onChange={(e) =>
+                      setFeatureWeights({
+                        ...featureWeights,
+                        [item.key]: Number(e.target.value),
+                      })
+                    }
+                    className="w-full accent-emerald-600"
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-4">
+              <h2 className="text-lg font-bold text-slate-800">勝率モデル・資金設定</h2>
+              <p className="text-xs text-slate-500">
+                推定勝率 = softmax(a×ln(市場勝率) + b×基礎スコア標準化値)。a=1・b=0で市場勝率と一致します。初期値は a=1.0 / b=0.3 です。検証画面で100レース以上溜まると推定値を採用できます。
+              </p>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <label className="text-sm font-medium text-slate-700">
+                  a（市場への信頼度）:{" "}
+                  <span className="font-bold text-emerald-700">{modelParams.a.toFixed(2)}</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="2"
+                    step="0.05"
+                    value={modelParams.a}
+                    onChange={(e) =>
+                      setModelParams({ ...modelParams, a: Number(e.target.value) })
+                    }
+                    className="mt-1 w-full accent-emerald-600"
+                  />
+                </label>
+                <label className="text-sm font-medium text-slate-700">
+                  b（基礎スコアの影響度）:{" "}
+                  <span className="font-bold text-emerald-700">{modelParams.b.toFixed(2)}</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="2"
+                    step="0.05"
+                    value={modelParams.b}
+                    onChange={(e) =>
+                      setModelParams({ ...modelParams, b: Number(e.target.value) })
+                    }
+                    className="mt-1 w-full accent-emerald-600"
+                  />
+                </label>
+                <label className="text-sm font-medium text-slate-700">
+                  資金額（ケリー目安用・円）
+                  <input
+                    type="number"
+                    min="0"
+                    step="1000"
+                    value={bankroll}
+                    onChange={(e) => setBankroll(Math.max(0, Number(e.target.value) || 0))}
+                    className="mt-1 w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm"
+                  />
+                </label>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setModelParams({ ...DEFAULT_MODEL_PARAMS })}
+                  className="bg-slate-200 hover:bg-slate-300 text-slate-700 text-sm font-medium px-4 py-2 rounded-lg transition"
+                >
+                  パラメータを初期値に戻す（a=1.0 / b=0.3）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFeatureWeights({ ...DEFAULT_FEATURE_WEIGHTS })}
+                  className="bg-slate-200 hover:bg-slate-300 text-slate-700 text-sm font-medium px-4 py-2 rounded-lg transition"
+                >
+                  基礎スコア重みを初期値に戻す
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                ケリー目安は資金の2%を上限とする仮想の目安です。馬券購入の自動化は行いません。
+              </p>
+            </div>
+
             <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-3">
               <h2 className="text-lg font-bold text-slate-800">
                 データ管理（JSONインポート / エクスポート / 初期化）
               </h2>
               <p className="text-xs text-slate-500">
-                ※レースJSONファイルを読み込むと既存のレースを残したまま追加（同一IDは更新）されます。全データバックアップには重み設定も含まれます。
+                ※レースJSONファイルを読み込むと既存のレースを残したまま追加（同一IDは更新）されます。全データバックアップには重み・基礎スコア重み・モデルパラメータ・資金額・過去走・結果・スナップショットも含まれます。旧形式のバックアップも読み込めます。
               </p>
               <div className="flex flex-wrap gap-3 pt-1">
                 <label className="bg-sky-600 hover:bg-sky-700 text-white text-sm font-medium px-4 py-2 rounded-lg cursor-pointer transition">
@@ -794,14 +1609,30 @@ export default function App() {
                   />
                 </label>
                 <button
-                  onClick={() => downloadJson("keiba_races.json", races)}
+                  onClick={() =>
+                    downloadText("keiba_races.json", JSON.stringify(races, null, 2))
+                  }
                   className="bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
                 >
                   現在の全レースをJSON保存
                 </button>
                 <button
                   onClick={() =>
-                    downloadJson("keiba_backup.json", createBackup(races, weights))
+                    downloadText(
+                      "keiba_backup.json",
+                      JSON.stringify(
+                        createBackup(races, weights, {
+                          pastPerformances,
+                          results,
+                          snapshots,
+                          featureWeights,
+                          modelParams,
+                          bankroll,
+                        }),
+                        null,
+                        2,
+                      ),
+                    )
                   }
                   className="bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
                 >
@@ -824,7 +1655,7 @@ export default function App() {
           <button
             key={item.page}
             onClick={() => setPage(item.page)}
-            className={`text-xs font-semibold px-2.5 py-1.5 rounded-lg ${
+            className={`text-xs font-semibold px-2 py-1.5 rounded-lg ${
               page === item.page ? "bg-emerald-50 text-emerald-700" : "text-slate-500"
             }`}
           >
@@ -832,6 +1663,269 @@ export default function App() {
           </button>
         ))}
       </nav>
+    </div>
+  );
+}
+
+function VerificationPanel(props: {
+  snapshots: PredictionSnapshot[];
+  results: RaceResult[];
+  evThreshold: number;
+  onEvThresholdChange: (v: number) => void;
+  modelParams: ModelParams;
+  onAdoptParams: (params: ModelParams) => void;
+}) {
+  const verified = useMemo(
+    () => collectVerifiedRaces(props.snapshots, props.results),
+    [props.snapshots, props.results],
+  );
+  const n = verified.length;
+  const modelLoss = logLoss(verified, (e) => e.modelProb);
+  const marketLoss = logLoss(verified, (e) => e.marketProb);
+  const brier = brierScore(verified);
+  const top = topPickStats(verified);
+  const evStats = expectedValueStats(verified, props.evThreshold);
+  const calibration = calibrationBins(verified);
+  const oddsBands = oddsBandStats(verified);
+  const estimate = useMemo(() => estimateParams(verified), [verified]);
+  const wf = useMemo(() => walkForward(verified), [verified]);
+  const period =
+    n > 0
+      ? `${verified[0].snapshot.raceDate ?? verified[0].snapshot.createdAt.slice(0, 10)} 〜 ${
+          verified[n - 1].snapshot.raceDate ?? verified[n - 1].snapshot.createdAt.slice(0, 10)
+        }`
+      : "-";
+  const enoughSamples = n >= 100;
+
+  const statCard = (label: string, value: string, sub: string) => (
+    <div className="bg-slate-50 rounded-lg border border-slate-100 p-3">
+      <div className="text-xs text-slate-500">{label}</div>
+      <div className="text-xl font-bold text-slate-800">{value}</div>
+      <div className="text-[11px] text-slate-500">{sub}</div>
+    </div>
+  );
+
+  return (
+    <div className="space-y-4">
+      <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-4">
+        <div>
+          <h2 className="text-lg font-bold text-slate-800">検証ダッシュボード</h2>
+          <p className="text-xs text-slate-500 mt-1">
+            対象は「予想を固定（スナップショット）し、結果を入力したレース」です。同一レースに複数固定した場合は最新の1件だけを使います。払戻未入力の回収率は固定時オッズで近似します。
+          </p>
+        </div>
+
+        {!enoughSamples && (
+          <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+            対象は{n}レースです。標本が少なく（目安100レース未満）、結論を出すには早い段階です。回収率などの数字は参考として見てください。
+          </p>
+        )}
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {statCard("対象レース数", `${n}レース`, `期間: ${period}`)}
+          {statCard(
+            "対数損失（モデル）",
+            fmtNum(modelLoss),
+            `市場: ${fmtNum(marketLoss)}（小さいほど良い、n=${n}）`,
+          )}
+          {statCard("Brierスコア", fmtNum(brier), `小さいほど良い（n=${n}）`)}
+          {statCard(
+            "モデル vs 市場",
+            modelLoss !== null && marketLoss !== null
+              ? modelLoss < marketLoss
+                ? "モデル優位"
+                : modelLoss > marketLoss
+                  ? "市場優位"
+                  : "同等"
+              : "-",
+            `対数損失の差: ${
+              modelLoss !== null && marketLoss !== null
+                ? (modelLoss - marketLoss).toFixed(3)
+                : "-"
+            }（n=${n}）`,
+          )}
+          {statCard(
+            "◎的中率",
+            top.hitRate !== null ? pct(top.hitRate) : "-",
+            `${top.hits}/${top.bets}レース`,
+          )}
+          {statCard(
+            "◎単勝回収率",
+            top.roi !== null ? pct(top.roi, 0) : "-",
+            `定額100円買い（n=${top.bets}）`,
+          )}
+          {statCard(
+            `期待値>${signedPct(props.evThreshold, 0)} 回収率`,
+            evStats.roi !== null ? pct(evStats.roi, 0) : "-",
+            `${evStats.hits}/${evStats.bets}頭的中`,
+          )}
+          {statCard(
+            "現在のパラメータ",
+            `a=${props.modelParams.a.toFixed(2)} / b=${props.modelParams.b.toFixed(2)}`,
+            "重み設定画面で手動調整可",
+          )}
+        </div>
+
+        <label className="flex items-center gap-3 text-sm text-slate-700">
+          期待値の閾値: <span className="font-bold">{signedPct(props.evThreshold, 0)}</span>
+          <input
+            type="range"
+            min="-0.2"
+            max="0.5"
+            step="0.05"
+            value={props.evThreshold}
+            onChange={(e) => props.onEvThresholdChange(Number(e.target.value))}
+            className="flex-1 accent-emerald-600"
+          />
+        </label>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-3">
+          <h3 className="text-sm font-bold text-slate-700">校正表（推定勝率 vs 実際の勝率）</h3>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[360px] text-sm text-left">
+              <thead className="bg-slate-100 text-xs text-slate-600">
+                <tr>
+                  <th className="px-3 py-2">推定勝率の帯</th>
+                  <th className="px-3 py-2 text-right">頭数</th>
+                  <th className="px-3 py-2 text-right">平均推定勝率</th>
+                  <th className="px-3 py-2 text-right">実際の勝率</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {calibration.map((bin) => (
+                  <tr key={bin.label}>
+                    <td className="px-3 py-2">{bin.label}</td>
+                    <td className="px-3 py-2 text-right">{bin.count}</td>
+                    <td className="px-3 py-2 text-right">
+                      {bin.avgProb !== null ? pct(bin.avgProb) : "-"}
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      {bin.actualRate !== null ? pct(bin.actualRate) : "-"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="text-[11px] text-slate-500">
+            平均推定勝率と実際の勝率が近いほど、確率の見積もりが合っています（対象{n}レース）。
+          </p>
+        </div>
+
+        <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-3">
+          <h3 className="text-sm font-bold text-slate-700">オッズ帯別成績（全出走馬・単勝定額）</h3>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[420px] text-sm text-left">
+              <thead className="bg-slate-100 text-xs text-slate-600">
+                <tr>
+                  <th className="px-3 py-2">オッズ帯</th>
+                  <th className="px-3 py-2 text-right">頭数</th>
+                  <th className="px-3 py-2 text-right">勝率</th>
+                  <th className="px-3 py-2 text-right">平均推定勝率</th>
+                  <th className="px-3 py-2 text-right">回収率</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {oddsBands.map((band) => (
+                  <tr key={band.label}>
+                    <td className="px-3 py-2">{band.label}</td>
+                    <td className="px-3 py-2 text-right">{band.bets}</td>
+                    <td className="px-3 py-2 text-right">
+                      {band.hitRate !== null ? pct(band.hitRate) : "-"}
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      {band.avgModelProb !== null ? pct(band.avgModelProb) : "-"}
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      {band.roi !== null ? pct(band.roi, 0) : "-"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="text-[11px] text-slate-500">対象{n}レースの全出走馬が母数です。</p>
+        </div>
+      </div>
+
+      <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 space-y-3">
+        <h3 className="text-sm font-bold text-slate-700">パラメータ推定（a / b グリッドサーチ）</h3>
+        {estimate ? (
+          <>
+            <p className="text-sm text-slate-700">
+              対数損失を最小化する推定値:{" "}
+              <span className="font-bold">
+                a={estimate.params.a.toFixed(1)} / b={estimate.params.b.toFixed(1)}
+              </span>{" "}
+              （対数損失 {estimate.logLoss.toFixed(3)}、n={estimate.sampleSize}）
+            </p>
+            {enoughSamples ? (
+              <button
+                type="button"
+                onClick={() => props.onAdoptParams(estimate.params)}
+                className="bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition"
+              >
+                推定値を採用する
+              </button>
+            ) : (
+              <p className="text-xs text-amber-700">
+                100レース未満のため推定値は参考表示のみで、採用はできません。初期値（a=1.0 / b=0.3）または手動設定を維持してください。過学習を避けるための制限です。
+              </p>
+            )}
+          </>
+        ) : (
+          <p className="text-sm text-slate-500">
+            検証対象レースがまだありません。予想を固定して結果を入力すると推定できるようになります。
+          </p>
+        )}
+
+        <h3 className="text-sm font-bold text-slate-700 pt-2">ウォークフォワード評価</h3>
+        {wf ? (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[480px] text-sm text-left">
+              <thead className="bg-slate-100 text-xs text-slate-600">
+                <tr>
+                  <th className="px-3 py-2">区分</th>
+                  <th className="px-3 py-2 text-right">レース数</th>
+                  <th className="px-3 py-2 text-right">対数損失</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                <tr>
+                  <td className="px-3 py-2">
+                    学習（前半）→ 推定 a={wf.estimatedParams?.a.toFixed(1) ?? "-"} / b=
+                    {wf.estimatedParams?.b.toFixed(1) ?? "-"}
+                  </td>
+                  <td className="px-3 py-2 text-right">{wf.trainSize}</td>
+                  <td className="px-3 py-2 text-right">-</td>
+                </tr>
+                <tr>
+                  <td className="px-3 py-2">評価（後半）・推定パラメータ適用</td>
+                  <td className="px-3 py-2 text-right">{wf.testSize}</td>
+                  <td className="px-3 py-2 text-right">{fmtNum(wf.testLogLossModel)}</td>
+                </tr>
+                <tr>
+                  <td className="px-3 py-2">評価（後半）・固定時点の推定勝率</td>
+                  <td className="px-3 py-2 text-right">{wf.testSize}</td>
+                  <td className="px-3 py-2 text-right">{fmtNum(wf.testLogLossSnapshot)}</td>
+                </tr>
+                <tr>
+                  <td className="px-3 py-2">評価（後半）・市場勝率</td>
+                  <td className="px-3 py-2 text-right">{wf.testSize}</td>
+                  <td className="px-3 py-2 text-right">{fmtNum(wf.testLogLossMarket)}</td>
+                </tr>
+              </tbody>
+            </table>
+            <p className="text-[11px] text-slate-500 mt-2">
+              古いデータで推定し、新しいデータで評価します。推定パラメータ適用の対数損失が市場より小さければ、基礎スコアに情報がある可能性を示します。
+            </p>
+          </div>
+        ) : (
+          <p className="text-sm text-slate-500">対象が4レース以上になると表示されます（現在{n}レース）。</p>
+        )}
+      </div>
     </div>
   );
 }

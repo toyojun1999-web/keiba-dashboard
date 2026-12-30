@@ -11,8 +11,8 @@ export function oddsScore(odds: number): number {
 }
 
 /**
- * Phase 1 では旧単一HTML版と同一の計算式を維持する。
- * 勝率・期待値への変換は Phase 2 で扱う。
+ * 従来スコア。旧単一HTML版と同一の計算式を維持する（参考表示）。
+ * 勝率・期待値は lib/probability.ts と lib/prediction.ts で別途計算する。
  */
 export function calcHorseScore(horse: Horse, weights: Weights): number {
   const totalWeight =

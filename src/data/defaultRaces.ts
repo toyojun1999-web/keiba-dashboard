@@ -1,4 +1,4 @@
-import type { Race, Weights } from "../types";
+import type { FeatureWeights, ModelParams, Race, Weights } from "../types";
 
 export const DEFAULT_WEIGHTS: Weights = {
   odds: 25,
@@ -59,3 +59,18 @@ export const DEFAULT_RACES: Race[] = [
     ],
   },
 ];
+
+
+export const DEFAULT_FEATURE_WEIGHTS: FeatureWeights = {
+  recentForm: 30,
+  distanceFit: 20,
+  courseFit: 15,
+  rest: 10,
+  jockey: 15,
+  weightChange: 5,
+  manual: 5,
+};
+
+export const DEFAULT_MODEL_PARAMS: ModelParams = { a: 1.0, b: 0.3 };
+export const DEFAULT_BANKROLL = 10000;
+export const MODEL_VERSION = "phase2-v1";
