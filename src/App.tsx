@@ -17,6 +17,7 @@ import {
   type CsvImportResult,
   type RaceCsvImportResult,
 } from "./lib/csv";
+import { isHorseDatabaseText, parseHorseDatabaseText } from "./lib/horseDatabase";
 import { createId, parseShutubaText } from "./lib/parser";
 import { buildPredictions, type HorsePrediction } from "./lib/prediction";
 import { kellyAmount, placeCountForField } from "./lib/probability";
@@ -115,6 +116,8 @@ export default function App() {
     surface: "芝",
   });
   const [previewRace, setPreviewRace] = useState<Race | null>(null);
+  const [previewPast, setPreviewPast] = useState<PastPerformance[]>([]);
+  const [previewWarnings, setPreviewWarnings] = useState<string[]>([]);
   const [pasteError, setPasteError] = useState("");
   const [csvText, setCsvText] = useState("");
   const [csvPreview, setCsvPreview] = useState<CsvImportResult | null>(null);
@@ -335,20 +338,55 @@ export default function App() {
 
   const handleConvertPaste = () => {
     setPasteError("");
+    // 「○○のデータベース」形式（馬ごとに過去走が並ぶコピペ）は専用パーサーで読む
+    if (isHorseDatabaseText(pasteText)) {
+      const result = parseHorseDatabaseText(pasteText, pasteMeta);
+      if (!result || result.race.horses.length === 0) {
+        setPasteError("馬データを抽出できませんでした。コピペ内容を確認してください。");
+        setPreviewRace(null);
+        setPreviewPast([]);
+        setPreviewWarnings([]);
+        return;
+      }
+      setPreviewRace(result.race);
+      setPreviewPast(result.pastPerformances);
+      setPreviewWarnings(result.warnings);
+      // 推定した今回の条件を入力欄にも反映する
+      setPasteMeta((prev) => ({
+        ...prev,
+        course: result.race.course,
+        surface: result.race.surface,
+        distance: result.race.distance,
+      }));
+      return;
+    }
     const parsed = parseShutubaText(pasteText, pasteMeta);
     if (parsed.horses.length === 0) {
       setPasteError("馬データを抽出できませんでした。出馬表の行が含まれているか確認してください。");
       setPreviewRace(null);
+      setPreviewPast([]);
+      setPreviewWarnings([]);
       return;
     }
     setPreviewRace(parsed);
+    setPreviewPast([]);
+    setPreviewWarnings([]);
   };
 
   const handleAddPreviewRace = () => {
     if (!previewRace) return;
     setRaces((prev) => [previewRace, ...prev]);
+    if (previewPast.length > 0) {
+      const { merged, added } = mergePastPerformances(pastPerformances, previewPast);
+      setPastPerformances(merged);
+      setNotice(
+        `レースと過去走${added}件を取り込みました（重複${previewPast.length - added}件は除外）。基礎スコアは過去走から計算されます。`,
+      );
+    }
     setSelectedRaceId(previewRace.id);
     setPreviewRace(null);
+    setPreviewPast([]);
+    setPreviewWarnings([]);
     setPasteText("");
     setPage("detail");
   };
@@ -1176,7 +1214,7 @@ export default function App() {
               <div>
                 <h2 className="text-lg font-bold text-slate-800">出馬表コピペ → レース追加</h2>
                 <p className="text-xs text-slate-500 mt-1">
-                  netkeibaの「馬名 / 性齢 / ○○のデータベース / 騎手 斤量 オッズ / N人気」形式のコピペに対応しています。性齢・斤量・厩舎・馬体重も取れる範囲で取り込みます。
+                  「○○のデータベース」形式（馬ごとに前走〜5走前の過去走が並ぶコピペ）に対応しています。過去走も一緒に取り込み、近走・距離適性・コース適性・休養・騎手評価を実データから計算します。従来の出馬表形式（馬名 / 性齢 / 騎手 斤量 オッズ / N人気）も使えます。日付・R数・レース名は上の入力欄の値を使います。
                 </p>
               </div>
 
@@ -1259,7 +1297,7 @@ export default function App() {
                 rows={8}
                 value={pasteText}
                 onChange={(e) => setPasteText(e.target.value)}
-                placeholder="ここに出馬表のテキストを貼り付けてください..."
+                placeholder="ここに「○○のデータベース」形式のテキストを貼り付けてください（全頭分まとめて可）..."
                 className="w-full border border-slate-300 rounded-lg p-3 text-sm font-mono"
               />
 
@@ -1283,12 +1321,21 @@ export default function App() {
               </div>
 
               {pasteError && <p className="text-sm text-rose-600">{pasteError}</p>}
+              {previewWarnings.length > 0 && (
+                <ul className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 space-y-1">
+                  {previewWarnings.map((w) => (
+                    <li key={w}>{w}</li>
+                  ))}
+                </ul>
+              )}
 
               {previewRace && (
                 <div className="border border-slate-200 rounded-lg overflow-x-auto">
                   <div className="bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 border-b border-slate-200">
-                    プレビュー: {previewRace.course} {previewRace.raceNo} {previewRace.name}（
-                    {previewRace.horses.length}頭）
+                    プレビュー: {previewRace.date} {previewRace.course} {previewRace.raceNo}{" "}
+                    {previewRace.name}（{previewRace.surface}
+                    {previewRace.distance}m・{previewRace.horses.length}頭
+                    {previewPast.length > 0 && `・過去走${previewPast.length}件`}）
                   </div>
                   <table className="w-full text-sm text-left">
                     <thead className="bg-slate-100 text-xs text-slate-600">
@@ -1299,6 +1346,7 @@ export default function App() {
                         <th className="px-3 py-2">騎手</th>
                         <th className="px-3 py-2 text-right">斤量</th>
                         <th className="px-3 py-2 text-right">単勝オッズ</th>
+                        <th className="px-3 py-2 text-right">過去走</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -1312,6 +1360,9 @@ export default function App() {
                             {h.weightCarried !== undefined ? h.weightCarried.toFixed(1) : "-"}
                           </td>
                           <td className="px-3 py-2 text-right">{Number(h.odds).toFixed(1)}</td>
+                          <td className="px-3 py-2 text-right">
+                            {previewPast.filter((p) => p.horseName === h.name).length}走
+                          </td>
                         </tr>
                       ))}
                     </tbody>

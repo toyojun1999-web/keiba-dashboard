@@ -450,3 +450,256 @@ describe("race entry csv import", () => {
     expect(errors[0]).toContain("3行目");
   });
 });
+
+describe("horse database paste format", () => {
+  const sample = `馬名
+最終
+オッズ
+本紙
+田沼
+騎手
+斤量
+前走
+2走前
+イノキのデータベース
+ミスターメロディ
+イノキ
+コイクレナイ
+(タイキシャトル)
+美浦・岩戸
+小菅誠
+築紫洋
+自
+中3週
+---.- (**人気)
+牡5 栗
+丸山
+1-0-1-4
+未定
+12/06  中京 12R
+2勝
+鳴海特別
+ハンデ
+5
+16頭
+4番
+15人気
+ダ1400
+左
+重
+1:23.4
+丸山元気
+54.0
+504kg
+(+6)
+前
+35.6
+- - 12 14
+後
+36.1
+H
+マーゴットサンズ
+(0.7)
+後方詰め
+10/11  東京 12R
+2勝クラス
+定量
+9
+16頭
+11番
+13人気
+ダ1300
+左
+良
+1:18.4
+菊沢一樹
+58.0
+498kg
+(-6)
+前
+36.6
+- - 8 10
+後
+35.9
+H
+オカメノコイ
+(0.6)
+流れ込む
+全場ダ	1	0	1	12
+中山ダ1200m	1	0	0	2
+エチャケナのデータベース
+ドレフォン
+エチャケナ
+エフティマイア
+(フジキセキ)
+美浦・金成
+吉野英子
+ハクレイファーム
+自
+中12週
+---.- (**人気)
+牝6 鹿
+○○
+-
+未定
+3ヵ月休養
+鉄砲 [0.0.0.3]
+10/03  東京 12R
+2勝クラス
+定量
+16
+16頭
+2番
+13人気
+ダ1400
+左
+良
+1:26.5
+伊藤工真
+56.0
+470kg
+(+8)
+前
+35.8
+- - 5 5
+後
+39.0
+H
+マジッククッキー
+(4.1)
+時計ＯＶ
+01/11  中山 12R
+2勝クラス
+定量
+5
+16頭
+6番
+11人気
+ダ1200
+右
+良
+1:12.0
+伊藤工真
+56.0
+452kg
+(-2)
+前
+34.5
+-
+出
+ - 10 11
+後
+37.5
+H
+スプランドゥール
+(1.1)
+直線差詰
+11/16  東京 7R
+2勝クラス
+定量
+8
+16頭
+1番
+10人気
+ダ1400
+左
+良
+1:25.3
+北村宏司
+56.0
+454kg
+(+2)
+前
+36.5
+- - 8 7
+後
+36.6
+M
+メイショウハチロー
+(1.1)
+中位流込
+全場ダ	2	1	1	10
+中山ダ1200m	0	0	0	2
+重不ダ	1	0	0`;
+
+  const meta2027: RaceMeta = {
+    date: "2027-01-04",
+    postTime: "15:45",
+    course: "中山",
+    raceNo: "11R",
+    name: "テストレース",
+    distance: 2000,
+    surface: "芝",
+  };
+
+  it("detects and parses horses with past performances", async () => {
+    const { isHorseDatabaseText, parseHorseDatabaseText } = await import(
+      "../src/lib/horseDatabase"
+    );
+    expect(isHorseDatabaseText(sample)).toBe(true);
+    const result = parseHorseDatabaseText(sample, meta2027)!;
+    expect(result.race.horses).toHaveLength(2);
+    // 集計行から今回の条件を推定
+    expect(result.race.course).toBe("中山");
+    expect(result.race.surface).toBe("ダ");
+    expect(result.race.distance).toBe(1200);
+
+    const inoki = result.race.horses[0];
+    expect(inoki.name).toBe("イノキ");
+    expect(inoki.sexAge).toBe("牡5");
+    expect(inoki.jockey).toBe("丸山");
+    expect(inoki.trainer).toBe("岩戸");
+    expect(inoki.odds).toBe(10.0); // 未定は仮置き
+    const echakena = result.race.horses[1];
+    expect(echakena.jockey).toBe("未定");
+
+    const inokiPast = result.pastPerformances.filter((p) => p.horseName === "イノキ");
+    expect(inokiPast).toHaveLength(2);
+    expect(inokiPast[0]).toMatchObject({
+      date: "2026-12-06",
+      course: "中京",
+      raceNo: "12R",
+      surface: "ダ",
+      distance: 1400,
+      going: "重",
+      finish: 5,
+      fieldSize: 16,
+      popularity: 15,
+      jockey: "丸山元気",
+      weightCarried: 54.0,
+      marginSec: 0.7,
+    });
+    expect(inokiPast[0].timeSec).toBeCloseTo(83.4, 5);
+
+    // 年の推定: 10/03 -> 01/11 -> 11/16 と遡る
+    const echakenaPast = result.pastPerformances.filter((p) => p.horseName === "エチャケナ");
+    expect(echakenaPast.map((p) => p.date)).toEqual([
+      "2026-10-03",
+      "2026-01-11",
+      "2025-11-16",
+    ]);
+    expect(result.warnings.some((w) => w.includes("オッズ未定"))).toBe(true);
+  });
+
+  it("past performances drive fundamental score and completeness", async () => {
+    const { parseHorseDatabaseText } = await import("../src/lib/horseDatabase");
+    const result = parseHorseDatabaseText(sample, meta2027)!;
+    const preds = buildPredictions(
+      result.race,
+      DEFAULT_WEIGHTS,
+      DEFAULT_FEATURE_WEIGHTS,
+      { a: 1.0, b: 0.3 },
+      result.pastPerformances,
+    );
+    expect(preds.reduce((s, p) => s + p.modelProb, 0)).toBeCloseTo(1, 10);
+    for (const p of preds) {
+      expect(p.fundamental.pastCount).toBeGreaterThan(0);
+      expect(p.fundamental.dataCompleteness).toBeGreaterThan(0.5);
+    }
+  });
+
+  it("returns null for non-database text", async () => {
+    const { parseHorseDatabaseText } = await import("../src/lib/horseDatabase");
+    expect(parseHorseDatabaseText("ただのテキスト", meta2027)).toBeNull();
+  });
+});
